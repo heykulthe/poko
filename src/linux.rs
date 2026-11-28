@@ -1,0 +1,850 @@
+//! Linux backend: raw X11 via x11rb (pure Rust, no Xlib, no toolkit).
+//! An override-redirect window, shaped with the SHAPE extension so every
+//! transparent pixel is truly see-through and click-through.
+//! Works on Xorg and on Wayland desktops through XWayland.
+
+use crate::art::{rgba, Canvas, H, W};
+use crate::Ev;
+use x11rb::connection::{Connection, RequestConnection};
+use x11rb::protocol::screensaver::ConnectionExt as _;
+use x11rb::protocol::shape::{self, ConnectionExt as _};
+use x11rb::protocol::xinput::{self, ConnectionExt as _};
+use x11rb::protocol::xproto::*;
+use std::collections::HashMap;
+use x11rb::protocol::Event;
+use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as _;
+
+pub struct Window {
+    conn: RustConnection,
+    win: u32,
+    gc: u32,
+    root: u32,
+    depth: u8,
+    scale: usize,
+    prev: Vec<u8>,
+    prev_rects: Vec<(i16, i16, u16, u16)>,
+    row_runs: Vec<Vec<(i32, i32)>>,
+    has_shape: bool,
+    has_xss: bool,
+    max_req: usize,
+    buf: Vec<u8>,
+    pos: (i32, i32),
+    workarea_atom: u32,
+    screen_wh: (i32, i32),
+    screen: Screen,
+    screen_num: usize,
+    atoms: HashMap<String, u32>,
+    keys: Vec<(u8, char)>,
+    backspace: u8,
+    overlay: Option<(u32, u32)>,
+    panel: Option<u32>,
+    panel_prev32: Vec<u32>,
+}
+
+impl Window {
+    pub fn new(scale_cfg: u32) -> Result<Window, String> {
+        if std::env::var_os("DISPLAY").is_none() {
+            return Err("No X11 display found ($DISPLAY is empty).\n\
+                 On Wayland, Poko runs through XWayland: make sure it is enabled \
+                 (it is by default on GNOME, KDE, Hyprland with xwayland, sway with xwayland)."
+                .into());
+        }
+        let (conn, screen_num) = RustConnection::connect(None).map_err(|e| format!("X11 connect: {e}"))?;
+        let screen = conn.setup().roots[screen_num].clone();
+        let root = screen.root;
+        let depth = screen.root_depth;
+        let ok_fmt = conn.setup().pixmap_formats.iter().any(|f| f.depth == depth && f.bits_per_pixel == 32);
+        if !ok_fmt || depth < 24 {
+            return Err(format!("Unsupported X visual (depth {depth}); need 24/32-bit TrueColor"));
+        }
+        let has_shape = conn.extension_information(shape::X11_EXTENSION_NAME).ok().flatten().is_some();
+        let has_xss = conn
+            .extension_information(x11rb::protocol::screensaver::X11_EXTENSION_NAME)
+            .ok()
+            .flatten()
+            .is_some();
+        let workarea_atom = conn
+            .intern_atom(false, b"_NET_WORKAREA")
+            .map_err(|e| e.to_string())?
+            .reply()
+            .map(|r| r.atom)
+            .unwrap_or(0);
+
+        let screen_wh = (screen.width_in_pixels as i32, screen.height_in_pixels as i32);
+        let screen_copy = screen.clone();
+        let mut w = Window {
+            conn,
+            win: 0,
+            gc: 0,
+            root,
+            depth,
+            scale: 1,
+            prev: Vec::new(),
+            prev_rects: Vec::new(),
+            row_runs: Vec::new(),
+            has_shape,
+            has_xss,
+            max_req: 0,
+            buf: Vec::new(),
+            pos: (0, 0),
+            workarea_atom,
+            screen_wh,
+            screen: screen_copy,
+            screen_num,
+            atoms: HashMap::new(),
+            keys: Vec::new(),
+            backspace: 0,
+            overlay: None,
+            panel: None,
+            panel_prev32: Vec::new(),
+        };
+        let wa = w.work_area();
+        w.scale = if scale_cfg > 0 { scale_cfg as usize } else { crate::auto_scale(wa.3) };
+        w.max_req = w.conn.maximum_request_bytes();
+
+        let win = w.conn.generate_id().map_err(|e| e.to_string())?;
+        let (ww, wh) = ((W * w.scale) as u16, (H * w.scale) as u16);
+        w.conn
+            .create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                win,
+                root,
+                0,
+                0,
+                ww,
+                wh,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new()
+                    .override_redirect(1)
+                    .background_pixmap(x11rb::NONE)
+                    .event_mask(
+                        EventMask::EXPOSURE
+                            | EventMask::BUTTON_PRESS
+                            | EventMask::BUTTON_RELEASE
+                            | EventMask::POINTER_MOTION,
+                    ),
+            )
+            .map_err(|e| e.to_string())?;
+        let _ = w.conn.change_property8(PropMode::REPLACE, win, AtomEnum::WM_NAME, AtomEnum::STRING, b"Poko");
+        let _ = w.conn.change_property8(PropMode::REPLACE, win, AtomEnum::WM_CLASS, AtomEnum::STRING, b"poko\0Poko\0");
+        let gc = w.conn.generate_id().map_err(|e| e.to_string())?;
+        w.conn.create_gc(gc, win, &CreateGCAux::new()).map_err(|e| e.to_string())?;
+        w.win = win;
+        w.gc = gc;
+        if w.has_shape {
+            // start fully transparent until the first frame arrives
+            let _ = w.conn.shape_rectangles(shape::SO::SET, shape::SK::BOUNDING, ClipOrdering::UNSORTED, win, 0, 0, &[]);
+        }
+        let _ = w.conn.map_window(win);
+        let _ = w.conn.flush();
+        Ok(w)
+    }
+
+    pub fn scale(&self) -> i32 {
+        self.scale as i32
+    }
+
+    /// Usable desktop area (x, y, w, h), i.e. without panels/docks.
+    pub fn work_area(&self) -> (i32, i32, i32, i32) {
+        let full = (0, 0, self.screen_wh.0, self.screen_wh.1);
+        if self.workarea_atom == 0 {
+            return full;
+        }
+        let Ok(c) = self.conn.get_property(false, self.root, self.workarea_atom, AtomEnum::CARDINAL, 0, 4) else {
+            return full;
+        };
+        match c.reply() {
+            Ok(r) => {
+                let v: Vec<u32> = r.value32().map(|i| i.collect()).unwrap_or_default();
+                if v.len() >= 4 && v[2] > 100 && v[3] > 100 {
+                    (v[0] as i32, v[1] as i32, v[2] as i32, v[3] as i32)
+                } else {
+                    full
+                }
+            }
+            Err(_) => full,
+        }
+    }
+
+    pub fn poll(&mut self, out: &mut Vec<Ev>) -> Result<(), String> {
+        loop {
+            let ev = self.conn.poll_for_event().map_err(|e| format!("X11 connection lost: {e}"))?;
+            let Some(ev) = ev else { break };
+            match ev {
+                Event::ButtonPress(e) if Some(e.event) == self.panel => {
+                    if e.detail == 1 {
+                        out.push(Ev::PanelDown { x: e.event_x as i32, y: e.event_y as i32 })
+                    } else if e.detail == 4 || e.detail == 5 {
+                        out.push(Ev::PanelScroll { up: e.detail == 4 })
+                    }
+                }
+                Event::MotionNotify(e) if Some(e.event) == self.panel => {
+                    out.push(Ev::PanelMotion { x: e.event_x as i32, y: e.event_y as i32 })
+                }
+                Event::Expose(e) if Some(e.window) == self.panel => self.panel_prev32.clear(),
+                Event::ClientMessage(e) if Some(e.window) == self.panel => {
+                    self.close_panel();
+                    out.push(Ev::PanelClosed);
+                }
+                Event::DestroyNotify(e) if Some(e.window) == self.panel => {
+                    self.panel = None;
+                    out.push(Ev::PanelClosed);
+                }
+                Event::ButtonPress(e) if e.detail == 4 || e.detail == 5 => {
+                    out.push(Ev::Scroll { x: e.event_x as i32, y: e.event_y as i32 })
+                }
+                Event::ButtonPress(e) if e.detail <= 3 => out.push(Ev::Down {
+                    btn: e.detail,
+                    x: e.event_x as i32,
+                    y: e.event_y as i32,
+                    rx: e.root_x as i32,
+                    ry: e.root_y as i32,
+                }),
+                Event::ButtonRelease(e) if e.detail <= 3 => out.push(Ev::Up { btn: e.detail }),
+                Event::KeyPress(e) => {
+                    let want = u16::from(ModMask::M1 | ModMask::CONTROL);
+                    if u16::from(e.state) & want != want {
+                        continue;
+                    }
+                    if let Some(&(_, c)) = self.keys.iter().find(|k| k.0 == e.detail) {
+                        out.push(Ev::Hotkey(c));
+                    }
+                }
+                // keystroke *timing* only: we look at nothing but "was it backspace"
+                Event::XinputRawKeyPress(e) => out.push(Ev::Key { backspace: e.detail == self.backspace as u32 }),
+                Event::MotionNotify(e) => out.push(Ev::Motion {
+                    x: e.event_x as i32,
+                    y: e.event_y as i32,
+                    rx: e.root_x as i32,
+                    ry: e.root_y as i32,
+                }),
+                Event::Expose(_) => {
+                    self.prev.clear();
+                    self.prev_rects.clear();
+                    self.row_runs.clear();
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    pub fn present(&mut self, cv: &Canvas) {
+        if self.prev == cv.px {
+            return;
+        }
+        let full = self.prev.len() != cv.px.len();
+        // Flicker-free: 1) shrink the visible shape to pixels opaque in BOTH frames,
+        // 2) upload the new pixels, 3) grow the shape to the new frame. The
+        // compositor never shows a stale or black (transparent) pixel.
+        // Row runs are cached; only rows that changed are rescanned.
+        let (cw, ch) = (cv.w, cv.h);
+        let mut new_runs: Vec<Vec<(i32, i32)>> = Vec::new();
+        if self.has_shape {
+            if full || self.row_runs.len() != ch {
+                self.row_runs = (0..ch).map(|y| row_runs(&self.prev, cv.w, y, cv.h)).collect();
+            }
+            new_runs = (0..ch)
+                .map(|y| {
+                    if !full && self.prev.len() == cv.px.len() && self.prev[y * cw..(y + 1) * cw] == cv.px[y * cw..(y + 1) * cw] {
+                        self.row_runs[y].clone()
+                    } else {
+                        row_runs(&cv.px, cw, y, ch)
+                    }
+                })
+                .collect();
+            if !full {
+                // X keeps no pixels outside the visible shape, so first GROW it to
+                // old ∪ new, draw, then shrink to the new frame (no black flashes).
+                let uni: Vec<Vec<(i32, i32)>> = self.row_runs.iter().zip(&new_runs).map(|(a, b)| union(a, b)).collect();
+                let rects = runs_to_rects(&uni);
+                let key = rect_key(&rects);
+                if key != self.prev_rects {
+                    let _ = self.conn.shape_rectangles(shape::SO::SET, shape::SK::BOUNDING, ClipOrdering::YX_BANDED, self.win, 0, 0, &rects);
+                    self.prev_rects = key;
+                }
+            }
+        }
+        let max_bytes = self.max_req.saturating_sub(64).max(4096);
+        let mut y = 0;
+        while y < ch {
+            let dirty = |y: usize| full || self.prev[y * cw..(y + 1) * cw] != cv.px[y * cw..(y + 1) * cw];
+            if !dirty(y) {
+                y += 1;
+                continue;
+            }
+            let y0 = y;
+            while y < ch && dirty(y) {
+                y += 1;
+            }
+            // only the columns that actually changed in this band
+            let (mut x0, mut x1) = (cw, 0usize);
+            for yy in y0..y {
+                let r = yy * cw;
+                if full {
+                    x0 = 0;
+                    x1 = cw;
+                    break;
+                }
+                let a = &self.prev[r..r + cw];
+                let b = &cv.px[r..r + cw];
+                if let Some(f) = a.iter().zip(b).position(|(p, q)| p != q) {
+                    let l = cw - a.iter().zip(b).rev().position(|(p, q)| p != q).unwrap_or(0);
+                    x0 = x0.min(f);
+                    x1 = x1.max(l);
+                }
+            }
+            if x1 <= x0 {
+                continue;
+            }
+            let bw = x1 - x0;
+            let rows_per = (max_bytes / (bw * 4)).max(1);
+            let mut ys = y0;
+            while ys < y {
+                let ye = (ys + rows_per).min(y);
+                self.buf.clear();
+                for yy in ys..ye {
+                    for &c in &cv.px[yy * cw + x0..yy * cw + x1] {
+                        let v = rgba(c);
+                        self.buf.extend_from_slice(&[v[2], v[1], v[0], 0]);
+                    }
+                }
+                let _ = self.conn.put_image(
+                    ImageFormat::Z_PIXMAP,
+                    self.win,
+                    self.gc,
+                    bw as u16,
+                    (ye - ys) as u16,
+                    x0 as i16,
+                    ys as i16,
+                    0,
+                    self.depth,
+                    &self.buf,
+                );
+                ys = ye;
+            }
+        }
+        self.prev.clear();
+        self.prev.extend_from_slice(&cv.px);
+        if self.has_shape {
+            let rects = runs_to_rects(&new_runs);
+            self.row_runs = new_runs;
+            let key = rect_key(&rects);
+            if key != self.prev_rects {
+                let _ = self.conn.shape_rectangles(shape::SO::SET, shape::SK::BOUNDING, ClipOrdering::YX_BANDED, self.win, 0, 0, &rects);
+                self.prev_rects = key;
+            }
+        }
+        let _ = self.conn.flush();
+        if self.buf.capacity() > 1 << 20 {
+            self.buf = Vec::new();
+        }
+    }
+
+    /// While Poko's menu is open, take the pointer so a click anywhere closes it.
+    pub fn grab(&mut self, on: bool) {
+        if on {
+            let _ = self.conn.grab_pointer(
+                false,
+                self.win,
+                EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION,
+                GrabMode::ASYNC,
+                GrabMode::ASYNC,
+                x11rb::NONE,
+                x11rb::NONE,
+                x11rb::CURRENT_TIME,
+            );
+        } else {
+            let _ = self.conn.ungrab_pointer(x11rb::CURRENT_TIME);
+        }
+        let _ = self.conn.flush();
+    }
+
+    // ---------------------------------------------------------- control panel window
+
+    /// Panel HiDPI factor.
+    pub fn panel_scale(&self) -> f32 {
+        if self.screen_wh.1 >= 1800 { 2.0 } else { 1.0 }
+    }
+
+    pub fn open_panel(&mut self, pw: usize, ph: usize) {
+        if let Some(p) = self.panel {
+            let _ = self.conn.configure_window(p, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
+            let _ = self.conn.flush();
+            return;
+        }
+        let Ok(id) = self.conn.generate_id() else { return };
+        let (pw, ph) = (pw as u16, ph as u16);
+        let wa = self.work_area();
+        let x = (wa.0 + (wa.2 - pw as i32) / 2).max(0) as i16;
+        let y = (wa.1 + (wa.3 - ph as i32) / 2).max(0) as i16;
+        let _ = self.conn.create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            id,
+            self.root,
+            x,
+            y,
+            pw,
+            ph,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new().background_pixel(0x1a1724).event_mask(
+                EventMask::EXPOSURE | EventMask::BUTTON_PRESS | EventMask::POINTER_MOTION | EventMask::STRUCTURE_NOTIFY,
+            ),
+        );
+        let utf8 = self.atom("UTF8_STRING");
+        let net_name = self.atom("_NET_WM_NAME");
+        let _ = self.conn.change_property8(PropMode::REPLACE, id, AtomEnum::WM_NAME, AtomEnum::STRING, b"Poko Control");
+        let _ = self.conn.change_property8(PropMode::REPLACE, id, net_name, utf8, "Poko Control".as_bytes());
+        let _ = self.conn.change_property8(PropMode::REPLACE, id, AtomEnum::WM_CLASS, AtomEnum::STRING, b"poko\0Poko\0");
+        let protocols = self.atom("WM_PROTOCOLS");
+        let del = self.atom("WM_DELETE_WINDOW");
+        let _ = self.conn.change_property32(PropMode::REPLACE, id, protocols, AtomEnum::ATOM, &[del]);
+        // fixed size
+        let mut hints = [0u32; 18];
+        hints[0] = 16 | 32 | 4; // PMinSize | PMaxSize | PPosition
+        hints[5] = pw as u32;
+        hints[6] = ph as u32;
+        hints[7] = pw as u32;
+        hints[8] = ph as u32;
+        let _ = self.conn.change_property32(PropMode::REPLACE, id, AtomEnum::WM_NORMAL_HINTS, AtomEnum::WM_SIZE_HINTS, &hints);
+        let _ = self.conn.map_window(id);
+        let _ = self.conn.flush();
+        self.panel = Some(id);
+        self.panel_prev32.clear();
+    }
+
+    pub fn close_panel(&mut self) {
+        if let Some(p) = self.panel.take() {
+            let _ = self.conn.destroy_window(p);
+            let _ = self.conn.flush();
+        }
+        self.panel_prev32 = Vec::new();
+    }
+
+    pub fn present_panel(&mut self, ui: &crate::ui::Ui) {
+        let Some(p) = self.panel else { return };
+        if self.panel_prev32 == ui.px {
+            return;
+        }
+        let max_rows = ((self.max_req.saturating_sub(64)) / (ui.w * 4)).max(1);
+        let mut y0 = 0;
+        while y0 < ui.h {
+            let y1 = (y0 + max_rows).min(ui.h);
+            self.buf.clear();
+            for &v in &ui.px[y0 * ui.w..y1 * ui.w] {
+                self.buf.extend_from_slice(&[v as u8, (v >> 8) as u8, (v >> 16) as u8, 0]);
+            }
+            let _ = self.conn.put_image(ImageFormat::Z_PIXMAP, p, self.gc, ui.w as u16, (y1 - y0) as u16, 0, y0 as i16, 0, self.depth, &self.buf);
+            y0 = y1;
+        }
+        self.panel_prev32.clear();
+        self.panel_prev32.extend_from_slice(&ui.px);
+        let _ = self.conn.flush();
+        self.buf = Vec::new();
+    }
+
+    /// Resize live (new pixel size).
+    pub fn set_scale(&mut self, s: usize) {
+        self.scale = s.max(1);
+        let (w, h) = ((W * self.scale) as u32, (H * self.scale) as u32);
+        let _ = self.conn.configure_window(self.win, &ConfigureWindowAux::new().width(w).height(h));
+        self.prev.clear();
+        self.prev_rects.clear();
+        self.row_runs.clear();
+        let _ = self.conn.flush();
+    }
+
+    pub fn move_to(&mut self, x: i32, y: i32) {
+        if (x, y) != self.pos {
+            self.pos = (x, y);
+            let _ = self.conn.configure_window(self.win, &ConfigureWindowAux::new().x(x).y(y));
+            let _ = self.conn.flush();
+        }
+    }
+
+    pub fn set_visible(&mut self, v: bool) {
+        let _ = if v { self.conn.map_window(self.win) } else { self.conn.unmap_window(self.win) };
+        self.prev.clear();
+        self.row_runs.clear();
+        let _ = self.conn.flush();
+    }
+
+    pub fn raise(&mut self) {
+        let _ = self.conn.configure_window(self.win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
+        let _ = self.conn.flush();
+    }
+
+    pub fn hover_update(&mut self, _cv: &Canvas) {}
+
+    /// True after an Expose: the window needs a full repaint.
+    pub fn needs_repaint(&self) -> bool {
+        self.prev.is_empty()
+    }
+
+    fn atom(&mut self, name: &str) -> u32 {
+        if let Some(&a) = self.atoms.get(name) {
+            return a;
+        }
+        let a = self.conn.intern_atom(false, name.as_bytes()).ok().and_then(|c| c.reply().ok()).map(|r| r.atom).unwrap_or(0);
+        self.atoms.insert(name.to_string(), a);
+        a
+    }
+
+    fn prop32(&mut self, w: u32, name: &str, ty: impl Into<u32>, len: u32) -> Vec<u32> {
+        let a = self.atom(name);
+        self.conn
+            .get_property(false, w, a, ty.into(), 0, len)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|r| r.value32().map(|v| v.collect()))
+            .unwrap_or_default()
+    }
+
+    /// Global hotkeys (Alt+L/P/S/B/N/F/M/T) and keystroke-cadence events.
+    pub fn setup_extras(&mut self, hotkeys: bool) {
+        let (min, max) = (self.conn.setup().min_keycode, self.conn.setup().max_keycode);
+        if let Some(r) = self.conn.get_keyboard_mapping(min, max - min + 1).ok().and_then(|c| c.reply().ok()) {
+            let per = r.keysyms_per_keycode.max(1) as usize;
+            for (i, chunk) in r.keysyms.chunks(per).enumerate() {
+                let kc = min + i as u8;
+                let sym = chunk.first().copied().unwrap_or(0);
+                if sym == 0xff08 && self.backspace == 0 {
+                    self.backspace = kc;
+                }
+                if hotkeys {
+                    for ch in "lpsbnfmt".chars() {
+                        if sym == ch as u32 && !self.keys.iter().any(|k| k.1 == ch) {
+                            self.keys.push((kc, ch));
+                        }
+                    }
+                }
+            }
+        }
+        for &(kc, _) in &self.keys {
+            for extra in [ModMask::from(0u16), ModMask::LOCK, ModMask::M2, ModMask::LOCK | ModMask::M2] {
+                let _ = self.conn.grab_key(false, self.root, ModMask::M1 | ModMask::CONTROL | extra, kc, GrabMode::ASYNC, GrabMode::ASYNC);
+            }
+        }
+        if self.conn.extension_information(xinput::X11_EXTENSION_NAME).ok().flatten().is_some()
+            && self.conn.xinput_xi_query_version(2, 2).ok().and_then(|c| c.reply().ok()).is_some()
+        {
+            let _ = self.conn.xinput_xi_select_events(
+                self.root,
+                &[xinput::EventMask { deviceid: 1, mask: vec![xinput::XIEventMask::RAW_KEY_PRESS] }],
+            );
+        }
+        let _ = self.conn.flush();
+    }
+
+    /// The focused (X11/XWayland) window: outer rect + title.
+    pub fn active_window(&mut self) -> Option<(i32, i32, i32, i32, String)> {
+        let root = self.root;
+        let w = *self.prop32(root, "_NET_ACTIVE_WINDOW", AtomEnum::WINDOW, 1).first()?;
+        if w == 0 || w == self.win {
+            return None;
+        }
+        let g = self.conn.get_geometry(w).ok()?.reply().ok()?;
+        let tr = self.conn.translate_coordinates(w, root, 0, 0).ok()?.reply().ok()?;
+        let ext = self.prop32(w, "_NET_FRAME_EXTENTS", AtomEnum::CARDINAL, 4);
+        let (l, r, t, b) = if ext.len() == 4 { (ext[0] as i32, ext[1] as i32, ext[2] as i32, ext[3] as i32) } else { (0, 0, 0, 0) };
+        let name_atom = self.atom("_NET_WM_NAME");
+        let utf8 = self.atom("UTF8_STRING");
+        let title = self
+            .conn
+            .get_property(false, w, name_atom, utf8, 0, 256)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| String::from_utf8_lossy(&r.value).to_string())
+            .unwrap_or_default();
+        Some((tr.dst_x as i32 - l, tr.dst_y as i32 - t, g.width as i32 + l + r, g.height as i32 + t + b, title))
+    }
+
+    /// Tile visible windows of the current desktop into halves / thirds / a grid.
+    pub fn tile(&mut self, wa: (i32, i32, i32, i32)) -> usize {
+        let root = self.root;
+        let list = self.prop32(root, "_NET_CLIENT_LIST", AtomEnum::WINDOW, 1024);
+        let desk = self.prop32(root, "_NET_CURRENT_DESKTOP", AtomEnum::CARDINAL, 1).first().copied();
+        let normal = self.atom("_NET_WM_WINDOW_TYPE_NORMAL");
+        let hidden = self.atom("_NET_WM_STATE_HIDDEN");
+        let mut wins = Vec::new();
+        for w in list {
+            if w == self.win {
+                continue;
+            }
+            let ty = self.prop32(w, "_NET_WM_WINDOW_TYPE", AtomEnum::ATOM, 8);
+            if !ty.is_empty() && !ty.contains(&normal) {
+                continue;
+            }
+            if self.prop32(w, "_NET_WM_STATE", AtomEnum::ATOM, 16).contains(&hidden) {
+                continue;
+            }
+            let d = self.prop32(w, "_NET_WM_DESKTOP", AtomEnum::CARDINAL, 1).first().copied();
+            if let (Some(cur), Some(d)) = (desk, d) {
+                if d != cur && d != 0xFFFF_FFFF {
+                    continue;
+                }
+            }
+            wins.push(w);
+        }
+        let n = wins.len();
+        if n == 0 {
+            return 0;
+        }
+        let (cols, rows) = match n {
+            1 => (1, 1),
+            2 => (2, 1),
+            3 => (3, 1),
+            _ => {
+                let c = (n as f32).sqrt().ceil() as usize;
+                (c, n.div_ceil(c))
+            }
+        };
+        let state = self.atom("_NET_WM_STATE");
+        let mv = self.atom("_NET_MOVERESIZE_WINDOW");
+        let (mh, mvv) = (self.atom("_NET_WM_STATE_MAXIMIZED_HORZ"), self.atom("_NET_WM_STATE_MAXIMIZED_VERT"));
+        let (cw, ch) = (wa.2 / cols as i32, wa.3 / rows as i32);
+        for (i, &w) in wins.iter().enumerate() {
+            let (cx, cy) = ((i % cols) as i32, (i / cols) as i32);
+            let ext = self.prop32(w, "_NET_FRAME_EXTENTS", AtomEnum::CARDINAL, 4);
+            let (l, r, t, b) = if ext.len() == 4 { (ext[0] as i32, ext[1] as i32, ext[2] as i32, ext[3] as i32) } else { (0, 0, 0, 0) };
+            let mask = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
+            let un = ClientMessageEvent::new(32, w, state, [0, mh, mvv, 2, 0]);
+            let _ = self.conn.send_event(false, root, mask, un);
+            let flags = 1 | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11) | (2 << 12);
+            let data = [
+                flags,
+                (wa.0 + cx * cw) as u32,
+                (wa.1 + cy * ch) as u32,
+                (cw - l - r).max(50) as u32,
+                (ch - t - b).max(50) as u32,
+            ];
+            let _ = self.conn.send_event(false, root, mask, ClientMessageEvent::new(32, w, mv, data));
+        }
+        let _ = self.conn.flush();
+        n
+    }
+
+    pub fn warp(&mut self, x: i32, y: i32) {
+        let _ = self.conn.warp_pointer(x11rb::NONE, self.root, 0, 0, 0, 0, x as i16, y as i16);
+        let _ = self.conn.flush();
+    }
+
+    /// Full-screen translucent "twilight" dim, click-through. Needs a compositor.
+    pub fn set_dim(&mut self, on: bool) -> bool {
+        if !on {
+            if let Some((w, cmap)) = self.overlay.take() {
+                let _ = self.conn.destroy_window(w);
+                let _ = self.conn.free_colormap(cmap);
+                let _ = self.conn.flush();
+            }
+            return true;
+        }
+        if self.overlay.is_some() {
+            return true;
+        }
+        let cm = self.atom(&format!("_NET_WM_CM_S{}", self.screen_num));
+        let owner = self.conn.get_selection_owner(cm).ok().and_then(|c| c.reply().ok()).map(|r| r.owner).unwrap_or(0);
+        if owner == 0 {
+            return false; // no compositor: an ARGB window would just be black
+        }
+        let visual = self
+            .screen
+            .allowed_depths
+            .iter()
+            .find(|d| d.depth == 32)
+            .and_then(|d| d.visuals.iter().find(|v| v.class == VisualClass::TRUE_COLOR))
+            .map(|v| v.visual_id);
+        let Some(visual) = visual else { return false };
+        let (Ok(w), Ok(cmap)) = (self.conn.generate_id(), self.conn.generate_id()) else { return false };
+        let _ = self.conn.create_colormap(ColormapAlloc::NONE, cmap, self.root, visual);
+        let (sw, sh) = self.screen_wh;
+        let _ = self.conn.create_window(
+            32,
+            w,
+            self.root,
+            0,
+            0,
+            sw as u16,
+            sh as u16,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            visual,
+            &CreateWindowAux::new()
+                .background_pixel(0x9a12_0828) // premultiplied ARGB: deep violet twilight
+                .border_pixel(0)
+                .colormap(cmap)
+                .override_redirect(1),
+        );
+        let _ = self.conn.shape_rectangles(shape::SO::SET, shape::SK::INPUT, ClipOrdering::UNSORTED, w, 0, 0, &[]);
+        let _ = self.conn.map_window(w);
+        let _ = self.conn.configure_window(self.win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
+        let _ = self.conn.flush();
+        self.overlay = Some((w, cmap));
+        true
+    }
+
+    /// Global mouse position (root coordinates).
+    pub fn pointer(&mut self) -> Option<(i32, i32)> {
+        let r = self.conn.query_pointer(self.root).ok()?.reply().ok()?;
+        Some((r.root_x as i32, r.root_y as i32))
+    }
+
+    /// Seconds since the user last touched keyboard/mouse, if we can know.
+    pub fn idle_secs(&mut self) -> Option<f64> {
+        let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some()
+            || std::env::var("XDG_SESSION_TYPE").map(|s| s == "wayland").unwrap_or(false);
+        if wayland {
+            // XWayland only sees X11 input, so ask the compositor instead (GNOME / Mutter).
+            return gnome_idle();
+        }
+        if !self.has_xss {
+            return None;
+        }
+        let r = self.conn.screensaver_query_info(self.root).ok()?.reply().ok()?;
+        Some(r.ms_since_user_input as f64 / 1000.0)
+    }
+}
+
+/// Opaque pixels -> horizontal runs, merged vertically into bands (YX-banded order).
+fn rect_key(r: &[Rectangle]) -> Vec<(i16, i16, u16, u16)> {
+    r.iter().map(|r| (r.x, r.y, r.width, r.height)).collect()
+}
+
+
+fn row_runs(px: &[u8], w: usize, y: usize, h: usize) -> Vec<(i32, i32)> {
+    let mut runs = Vec::new();
+    if y >= h || px.len() < (y + 1) * w {
+        return runs;
+    }
+    let row = &px[y * w..(y + 1) * w];
+    let mut x = 0;
+    while x < w {
+        if row[x] != b'.' {
+            let x0 = x;
+            while x < w && row[x] != b'.' {
+                x += 1;
+            }
+            runs.push((x0 as i32, (x - x0) as i32));
+        } else {
+            x += 1;
+        }
+    }
+    runs
+}
+
+fn union(a: &[(i32, i32)], b: &[(i32, i32)]) -> Vec<(i32, i32)> {
+    let mut all: Vec<(i32, i32)> = a.iter().chain(b.iter()).map(|&(x, w)| (x, x + w)).collect();
+    all.sort_unstable();
+    let mut out: Vec<(i32, i32)> = Vec::new();
+    for (s, e) in all {
+        if let Some(last) = out.last_mut() {
+            if s <= last.1 {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        out.push((s, e));
+    }
+    out.into_iter().map(|(s, e)| (s, e - s)).collect()
+}
+
+#[allow(dead_code)]
+fn intersect(a: &[(i32, i32)], b: &[(i32, i32)]) -> Vec<(i32, i32)> {
+    let mut out = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        let (a0, a1) = (a[i].0, a[i].0 + a[i].1);
+        let (b0, b1) = (b[j].0, b[j].0 + b[j].1);
+        let (s, e) = (a0.max(b0), a1.min(b1));
+        if e > s {
+            out.push((s, e - s));
+        }
+        if a1 < b1 {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    out
+}
+
+/// Merge identical consecutive rows of runs into YX-banded rectangles.
+fn runs_to_rects(rows: &[Vec<(i32, i32)>]) -> Vec<Rectangle> {
+    let mut rects: Vec<Rectangle> = Vec::new();
+    let mut band_start = 0usize;
+    let mut prev: Option<&Vec<(i32, i32)>> = None;
+    for (y, runs) in rows.iter().enumerate() {
+        if !runs.is_empty() && prev == Some(runs) {
+            for r in &mut rects[band_start..] {
+                r.height += 1;
+            }
+        } else {
+            band_start = rects.len();
+            for &(x0, w) in runs {
+                rects.push(Rectangle { x: x0 as i16, y: y as i16, width: w as u16, height: 1 });
+            }
+        }
+        prev = Some(runs);
+    }
+    rects
+}
+
+#[allow(dead_code)]
+fn shape_rects(px: &[u8], w: usize, h: usize) -> Vec<Rectangle> {
+    let mut rects: Vec<Rectangle> = Vec::new();
+    let mut prev_runs: Vec<(i32, i32)> = Vec::new();
+    let mut band_start = 0usize;
+    for y in 0..h {
+        let row = &px[y * w..(y + 1) * w];
+        let mut runs = Vec::new();
+        let mut x = 0;
+        while x < w {
+            if row[x] != b'.' {
+                let x0 = x;
+                while x < w && row[x] != b'.' {
+                    x += 1;
+                }
+                runs.push((x0 as i32, (x - x0) as i32));
+            } else {
+                x += 1;
+            }
+        }
+        if !runs.is_empty() && runs == prev_runs {
+            for r in &mut rects[band_start..] {
+                r.height += 1;
+            }
+        } else {
+            band_start = rects.len();
+            for &(x0, rw) in &runs {
+                rects.push(Rectangle { x: x0 as i16, y: y as i16, width: rw as u16, height: 1 });
+            }
+        }
+        prev_runs = runs;
+    }
+    rects
+}
+
+fn gnome_idle() -> Option<f64> {
+    let out = std::process::Command::new("gdbus")
+        .args([
+            "call",
+            "--session",
+            "--dest",
+            "org.gnome.Mutter.IdleMonitor",
+            "--object-path",
+            "/org/gnome/Mutter/IdleMonitor/Core",
+            "--method",
+            "org.gnome.Mutter.IdleMonitor.GetIdletime",
+        ])
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    let s = String::from_utf8_lossy(&out.stdout);
+    let n: String = s.split("uint64").nth(1)?.chars().filter(|c| c.is_ascii_digit()).collect();
+    n.parse::<f64>().ok().map(|ms| ms / 1000.0)
+}

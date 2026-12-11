@@ -1,0 +1,860 @@
+//! Talking to Poko: the "Tell Poko…" command bar, what she understands, the
+//! clipboard helper, and the things she remembers for you (notes + reminders).
+//! Child module of `brain`.
+
+use super::*;
+use crate::text::Weight;
+use crate::ui::{icon, Ui};
+
+/// Logical size of the command bar window.
+pub const BAR_W: usize = 620;
+pub const BAR_H: usize = 124;
+
+pub struct Bar {
+    pub text: String,
+    pub reply: Option<String>,
+    pub hist: Option<usize>,
+    pub opened: f64,
+}
+
+pub enum Key {
+    Char(char),
+    Back,
+    Enter,
+    Esc,
+    Up,
+    Down,
+    ClearLine,
+    DeleteWord,
+    Paste(String),
+}
+
+/// A clickable action offered in her speech bubble.
+#[derive(Clone)]
+pub enum BubbleAct {
+    Copy(String, &'static str),
+    Note(String),
+}
+
+const EXAMPLES: &[&str] = &[
+    "go to the left",
+    "come here",
+    "follow me",
+    "remind me to stretch in 20 min",
+    "remember the wifi password is on the fridge",
+    "what do you remember?",
+    "play ball",
+    "laser",
+    "nap",
+    "focus 25",
+    "wear the crown",
+    "go up on a window",
+];
+
+impl Brain {
+    pub fn bar_open(&self) -> bool {
+        self.bar.is_some()
+    }
+
+    pub(super) fn open_bar(&mut self, now: f64) {
+        if self.bar.is_none() {
+            self.bar = Some(Bar { text: String::new(), reply: None, hist: None, opened: now });
+            self.belt = None;
+            if self.mode == Mode::Idle && !self.busy() {
+                self.set_mode(Mode::Curious, 2.0);
+            }
+        }
+    }
+
+    pub fn bar_close(&mut self) {
+        self.bar = None;
+    }
+
+    /// Close a forgotten bar after a while.
+    pub(super) fn step_bar(&mut self, now: f64) {
+        if let Some(b) = &self.bar {
+            if now - b.opened > 90.0 {
+                self.bar = None;
+            }
+        }
+    }
+
+    pub fn bar_key(&mut self, k: Key, now: f64) {
+        if self.bar.is_none() {
+            return;
+        }
+        let Some(bar) = &mut self.bar else { return };
+        match k {
+            Key::Char(c) => {
+                if bar.text.chars().count() < 200 {
+                    bar.text.push(c);
+                }
+                bar.reply = None;
+            }
+            Key::Back => {
+                bar.text.pop();
+            }
+            Key::ClearLine => bar.text.clear(),
+            Key::DeleteWord => {
+                let t = bar.text.trim_end().to_string();
+                let cut = t.rfind(' ').map(|i| i + 1).unwrap_or(0);
+                bar.text.truncate(cut);
+            }
+            Key::Paste(s) => {
+                let s = if s.is_empty() { self.clip_hist.front().cloned().unwrap_or_default() } else { s };
+                let Some(bar) = &mut self.bar else { return };
+                let s: String = s.chars().filter(|c| !c.is_control()).take(200).collect();
+                bar.text.push_str(&s);
+            }
+            Key::Esc => self.bar = None,
+            Key::Up | Key::Down => {
+                if self.cmd_hist.is_empty() {
+                    return;
+                }
+                let n = self.cmd_hist.len();
+                let i = match (bar.hist, matches!(k, Key::Up)) {
+                    (None, true) => n - 1,
+                    (Some(i), true) => i.saturating_sub(1),
+                    (Some(i), false) if i + 1 < n => i + 1,
+                    _ => {
+                        bar.hist = None;
+                        bar.text.clear();
+                        return;
+                    }
+                };
+                bar.hist = Some(i);
+                bar.text = self.cmd_hist[i].clone();
+            }
+            Key::Enter => {
+                let text = bar.text.trim().to_string();
+                if text.is_empty() {
+                    self.bar = None;
+                    return;
+                }
+                if self.cmd_hist.last() != Some(&text) {
+                    self.cmd_hist.push(text.clone());
+                    if self.cmd_hist.len() > 30 {
+                        self.cmd_hist.remove(0);
+                    }
+                }
+                self.bar = None;
+                self.command(&text, now);
+            }
+        }
+    }
+
+    /// Draw the command bar (rounded, macOS spotlight-ish).
+    pub fn bar_render(&self, ui: &mut Ui, now: f64) {
+        let Some(bar) = &self.bar else { return };
+        let (w, h) = (BAR_W as f32, BAR_H as f32);
+        ui.px.fill(0x000000);
+        ui.rrect(0.0, 0.0, w, h, 18.0, 0xc9c9cf);
+        ui.rrect(1.0, 1.0, w - 2.0, h - 2.0, 17.0, 0xfbfbfd);
+        // Poko's paw badge
+        ui.circle(36.0, 38.0, 20.0, 0xffe6cc);
+        icon(ui, "paw", 36.0, 38.0, 11.0, 0xe2843a);
+        let size = 24.0;
+        if bar.text.is_empty() {
+            ui.text_mid("Tell Poko…", 66.0, 18.0, 40.0, size, Weight::Regular, 0xa1a1a6);
+        } else {
+            // keep the end of long input visible
+            let mut shown = bar.text.clone();
+            while ui.text_w(&shown, size, Weight::Regular) > w - 100.0 && !shown.is_empty() {
+                shown.remove(0);
+            }
+            ui.text_mid(&shown, 66.0, 18.0, 40.0, size, Weight::Regular, 0x1d1d1f);
+            let cw = ui.text_w(&shown, size, Weight::Regular);
+            if ((now - bar.opened) * 2.0) as i64 % 2 == 0 {
+                ui.rrect(68.0 + cw, 25.0, 2.0, 26.0, 1.0, 0x007aff);
+            }
+        }
+        if bar.text.is_empty() && ((now - bar.opened) * 2.0) as i64 % 2 == 0 {
+            ui.rrect(66.0, 25.0, 2.0, 26.0, 1.0, 0x007aff);
+        }
+        ui.rrect(16.0, 72.0, w - 32.0, 1.0, 0.0, 0xe5e5ea);
+        let hint = if bar.text.is_empty() {
+            let i = ((now - bar.opened) / 2.5) as usize % EXAMPLES.len();
+            format!("Try “{}”", EXAMPLES[i])
+        } else {
+            self.preview(&bar.text)
+        };
+        ui.text_mid(&hint, 24.0, 80.0, 30.0, 15.0, Weight::Regular, 0x86868b);
+        ui.text_mid("↵ to send · esc to close", w - 200.0, 80.0, 30.0, 13.0, Weight::Regular, 0xb0b0b5);
+    }
+
+    /// What she thinks you mean, while you type.
+    fn preview(&self, t: &str) -> String {
+        let t = t.to_lowercase();
+        let has = |w: &str| t.contains(w);
+        if has("remind") {
+            "She'll remind you (try “in 10 min” or “at 15:30”)".into()
+        } else if has("remember") || t.starts_with("note") {
+            "She'll remember that for you".into()
+        } else if has("follow") {
+            "She'll follow your cursor until you say “stay”".into()
+        } else if has("come") || has("here") {
+            "She'll come to your cursor".into()
+        } else if has("left") || has("right") || has("center") || has("middle") || has("corner") {
+            "She'll walk over there".into()
+        } else {
+            "Press ↵ and she'll do her best".into()
+        }
+    }
+
+    // ------------------------------------------------------------ commands
+
+    /// Understand a plain-English request.
+    pub fn command(&mut self, raw: &str, now: f64) {
+        let t = raw.trim().to_lowercase();
+        let t = t.trim_start_matches("poko").trim_start_matches([',', ' ', '!']).trim_end_matches(['.', '!', '?']).trim().to_string();
+        let has = |w: &str| t.split(|c: char| !c.is_alphanumeric() && c != '\'').any(|x| x == w);
+        let any = |ws: &[&str]| ws.iter().any(|w| has(w));
+        let starts = |p: &str| t.starts_with(p);
+        let s = self.scale;
+        let (lo, hi) = self.x_range();
+        let floor = self.floor();
+        self.belt = None;
+        if self.mode == Mode::Sleep && !any(&["sleep", "nap"]) {
+            self.set_mode(Mode::Idle, 0.0);
+        }
+
+        // --- memory
+        if let Some(rest) = strip_any(&t, &["remind me to ", "remind me ", "reminder "]) {
+            let rest = raw_tail(raw, rest);
+            match parse_when(&rest, now, self.tz_offset) {
+                Some((due, what)) => {
+                    let what = if what.is_empty() { "the thing!".to_string() } else { what };
+                    self.st.reminders.push((due, what.clone()));
+                    self.st.save_memory();
+                    let mins = ((due - now) / 60.0).round() as i64;
+                    let when = if mins < 60 { format!("IN {mins} MIN") } else { format!("AT {}", hhmm(due, self.tz_offset)) };
+                    self.say(&format!("OK! {when}\nI'LL REMIND YOU ♥"), 3.5);
+                    self.set_mode(Mode::Happy, 1.5);
+                    self.sound(Snd::Chirp);
+                }
+                None => self.say("WHEN THO?\n(\"IN 10 MIN\")", 3.5),
+            }
+            return;
+        }
+        if starts("what do you remember") || starts("what did i") || t == "notes" || starts("show notes") || starts("list notes") || starts("my notes") {
+            if self.st.notes.is_empty() {
+                self.say("NOTHING YET!\nSAY \"REMEMBER ...\"", 3.5);
+            } else {
+                let n = self.st.notes.len();
+                let mut lines: Vec<String> = self.st.notes.iter().rev().take(3).map(|(_, x)| short(x, 26)).collect();
+                lines.reverse();
+                self.say(&format!("I REMEMBER ({n}):\n{}", lines.join("\n")), 8.0);
+                self.queue.push_back(("ALL OF IT IS IN\nMY PANEL ♥".into(), 3.0));
+            }
+            self.set_mode(Mode::Curious, 2.0);
+            return;
+        }
+        if let Some(rest) = strip_any(&t, &["forget everything", "forget all"]) {
+            let _ = rest;
+            self.st.notes.clear();
+            self.st.save_memory();
+            self.say("*BONK* MEMORY\nWIPED ★", 3.0);
+            self.set_mode(Mode::HeadShake, 1.5);
+            return;
+        }
+        if let Some(rest) = strip_any(&t, &["forget "]) {
+            let before = self.st.notes.len();
+            self.st.notes.retain(|(_, n)| !n.to_lowercase().contains(rest.trim()));
+            let gone = before - self.st.notes.len();
+            self.st.save_memory();
+            self.say(&if gone > 0 { format!("FORGOT {gone}\nTHING(S) ★") } else { "I DON'T REMEMBER\nTHAT ANYWAY".into() }, 3.0);
+            return;
+        }
+        if let Some(rest) = strip_any(&t, &["remember that ", "remember ", "note that ", "note ", "write down ", "save "]) {
+            let rest = raw_tail(raw, rest);
+            if rest.trim().is_empty() {
+                self.say("REMEMBER WHAT?", 2.5);
+                return;
+            }
+            self.remember(rest.trim(), now);
+            return;
+        }
+        if let Some(rest) = strip_any(&t, &["where is ", "where are ", "where's ", "what is ", "what's ", "what was "]) {
+            // search notes first
+            let words: Vec<&str> = rest.split_whitespace().filter(|w| w.len() > 2 && !["the", "my", "our"].contains(w)).collect();
+            let hit = self.st.notes.iter().rev().find(|(_, n)| {
+                let n = n.to_lowercase();
+                !words.is_empty() && words.iter().all(|w| n.contains(w))
+            });
+            if let Some((_, n)) = hit {
+                self.say(&format!("YOU TOLD ME:\n{}", wrap(n, 24, 4)), 7.0);
+                self.set_mode(Mode::Happy, 1.5);
+                return;
+            }
+            if rest.contains("time") {
+                self.say(&format!("IT'S {} ★", hhmm(now, self.tz_offset)), 3.0);
+                return;
+            }
+        }
+        if starts("timer") || starts("set a timer") || starts("set timer") {
+            if let Some((due, _)) = parse_when(&t.replace("set a timer", "").replace("set timer", "").replace("timer", "in"), now, self.tz_offset) {
+                self.st.reminders.push((due, "TIMER DONE! ★".into()));
+                self.st.save_memory();
+                self.say(&format!("TIMER SET ★\n{} MIN", ((due - now) / 60.0).round()), 3.0);
+                return;
+            }
+        }
+
+        // --- where to go
+        if any(&["stay", "sit", "stop", "freeze", "wait", "halt"]) && !has("sitting") {
+            self.follow = false;
+            self.nav = None;
+            self.stay_until = now + 20.0 * 60.0;
+            if self.busy() {
+                self.end_fun();
+            }
+            self.stance = Body::Sit;
+            self.set_mode(Mode::Idle, 0.0);
+            self.say_one(&["OK, I'LL STAY\nRIGHT HERE ♥", "*SITS*\nGOOD GIRL?"], 2.5);
+            if self.air.is_none() && self.plat == 0 {
+                self.st.home = Some(self.win);
+            }
+            return;
+        }
+        if has("follow") {
+            self.follow = true;
+            self.stay_until = 0.0;
+            self.say_one(&["RIGHT BEHIND\nYOU ♥", "FOLLOWING!\n(SAY \"STAY\")"], 2.5);
+            self.sound(Snd::Chirp);
+            return;
+        }
+        if any(&["come", "here", "c'mere", "kitty", "pspsps", "puppy"]) || starts("psps") {
+            self.follow = false;
+            self.stay_until = 0.0;
+            self.come_to_pointer();
+            return;
+        }
+        let side = if any(&["left", "west"]) {
+            Some(lo + (hi - lo) / 10)
+        } else if any(&["right", "east"]) {
+            Some(hi - (hi - lo) / 10)
+        } else if any(&["center", "centre", "middle"]) {
+            Some((lo + hi) / 2)
+        } else if has("corner") || starts("go home") || t == "home" {
+            Some(self.corner.0 + CAT_CX * s)
+        } else {
+            None
+        };
+        if let Some(x) = side {
+            self.follow = false;
+            self.stay_until = now + 10.0 * 60.0;
+            if self.busy() {
+                self.end_fun();
+            }
+            let p = if any(&["up", "top", "window"]) { self.plats.iter().min_by_key(|p| p.y).copied().unwrap_or(floor) } else { floor };
+            self.go_to(x, p, 3);
+            self.say_one(&["ON MY WAY!", "OKIE! ★", "*TROTS OVER*"], 2.0);
+            return;
+        }
+        if any(&["up", "climb", "window", "top", "high"]) && !any(&["wake", "give", "shut"]) {
+            if let Some(p) = self.plats.iter().min_by_key(|p| p.y).copied() {
+                self.stay_until = now + 10.0 * 60.0;
+                self.go_to((p.x0 + p.x1) / 2, p, 4);
+                self.say("UP I GO! ★", 2.0);
+            } else {
+                self.say("NO WINDOWS TO\nCLIMB ON :(", 3.0);
+            }
+            return;
+        }
+        if any(&["down", "floor", "ground"]) && !any(&["calm", "slow"]) {
+            let (fx, _) = self.feet();
+            self.go_to(fx, floor, 3);
+            self.say("COMING DOWN!", 2.0);
+            return;
+        }
+        if any(&["roam", "explore", "wander", "adventure", "go"]) {
+            self.stay_until = 0.0;
+            self.follow = false;
+            self.explore();
+            return;
+        }
+
+        // --- activity level
+        if starts("activity") || starts("be ") || any(&["calm", "chill", "hyper", "playful", "lazy", "energetic"]) {
+            let lvl = if any(&["chill", "calm", "lazy", "quiet", "relax"]) {
+                Some(0)
+            } else if any(&["hyper", "crazy", "energetic", "wild", "max"]) {
+                Some(3)
+            } else if any(&["playful", "fun", "active"]) {
+                Some(2)
+            } else if any(&["normal", "default"]) {
+                Some(1)
+            } else {
+                None
+            };
+            if let Some(l) = lvl {
+                self.act(Act::SetActivity(l), now);
+                return;
+            }
+        }
+
+        // --- games & care
+        let a = if any(&["laser", "dot", "pointer"]) {
+            Some(Act::Laser)
+        } else if any(&["ball", "fetch", "throw"]) {
+            Some(Act::Ball)
+        } else if any(&["feather"]) {
+            Some(Act::Feather)
+        } else if any(&["fish", "fishing"]) {
+            Some(Act::Fish)
+        } else if any(&["hide", "seek"]) {
+            Some(Act::Hide)
+        } else if any(&["box"]) {
+            Some(Act::Box)
+        } else if any(&["yarn"]) {
+            Some(Act::Yarn)
+        } else if any(&["catnip"]) {
+            Some(Act::Catnip)
+        } else if any(&["treat", "snack", "cookie"]) {
+            Some(Act::Treat)
+        } else if any(&["feed", "food", "eat", "hungry", "dinner", "breakfast", "lunch"]) {
+            Some(Act::Feed)
+        } else if any(&["tuna"]) {
+            Some(Act::Tuna)
+        } else if any(&["water", "drink", "thirsty"]) {
+            Some(Act::Water)
+        } else if any(&["brush", "groom"]) {
+            Some(Act::Brush)
+        } else if any(&["bath", "wash"]) {
+            Some(Act::Bath)
+        } else if starts("high five") || has("highfive") {
+            Some(Act::HighFive)
+        } else if any(&["focus", "pomodoro", "work"]) && !any(&["stop", "end"]) {
+            Some(Act::Focus)
+        } else if any(&["focus", "pomodoro"]) {
+            Some(Act::StopFocus)
+        } else if has("break") && any(&["end", "stop", "over"]) {
+            Some(Act::EndBreak)
+        } else if has("break") || has("rest") {
+            Some(Act::Break)
+        } else if has("snooze") || has("later") {
+            Some(Act::Snooze)
+        } else if any(&["breathe", "breathing", "breath"]) {
+            Some(Act::Breathe)
+        } else if any(&["stretch", "exercise"]) {
+            Some(Act::Routine)
+        } else if any(&["transform", "dog", "cat", "puppy", "doggo", "kitty"]) && !has("fact") {
+            Some(Act::SetSpecies(if any(&["dog", "puppy", "doggo"]) { true } else if any(&["cat", "kitty"]) { false } else { !self.is_dog() }))
+        } else if any(&["settings", "panel", "options", "preferences"]) {
+            Some(Act::Panel)
+        } else if any(&["quiet", "shh", "shush", "silence", "mute"]) {
+            Some(Act::Quiet)
+        } else if any(&["clean", "decode", "prettify", "pretty", "minify", "transmute", "convert"]) {
+            Some(Act::Alchemy)
+        } else if any(&["ocr", "read"]) && has("screen") {
+            Some(Act::Ocr)
+        } else if any(&["tile", "arrange"]) {
+            Some(Act::Tile)
+        } else if any(&["noise", "rain", "purr"]) && !has("stop") {
+            Some(Act::PurrNoise)
+        } else if any(&["joke", "funny"]) {
+            self.joke();
+            return;
+        } else if has("fact") {
+            if self.is_dog() {
+                self.say_one(DOG_FACTS, 5.0)
+            } else {
+                self.say_one(FACTS, 5.0)
+            }
+            return;
+        } else if any(&["bye", "goodbye", "quit", "exit"]) {
+            Some(Act::Quit)
+        } else {
+            None
+        };
+        if let Some(a) = a {
+            self.act(a, now);
+            return;
+        }
+
+        // --- outfits
+        if any(&["wear", "put", "outfit", "dress", "hat", "naked", "undress"]) {
+            if any(&["off", "naked", "nothing", "undress", "remove"]) {
+                self.act(Act::WearSet(Wear::None), now);
+                return;
+            }
+            for w in Wear::ALL {
+                if t.contains(&w.name().to_lowercase()) || t.contains(w.key()) {
+                    self.act(Act::WearSet(w), now);
+                    return;
+                }
+            }
+            self.act(Act::NextOutfit, now);
+            return;
+        }
+
+        // --- moves
+        let m = if any(&["sleep", "nap", "bed", "night"]) {
+            Some((Mode::Sleep, 45.0, "ZZZ... ♥"))
+        } else if any(&["dance", "party", "music"]) {
+            Some((Mode::Dance, 6.0, "♪ ♪ ♪"))
+        } else if any(&["spin", "tail", "twirl"]) {
+            Some((Mode::Spin, 3.0, "WHEEE!"))
+        } else if any(&["roll", "belly", "over"]) {
+            Some((Mode::BellyUp, 6.0, "*ROLLS OVER*"))
+        } else if any(&["jump", "hop"]) {
+            Some((Mode::Hop, 2.0, "HOP! ★"))
+        } else if any(&["speak", "meow", "bark", "talk", "sing"]) {
+            Some((Mode::Meow, 2.0, if self.is_dog() { "WOOF!" } else { "MEOW!" }))
+        } else if any(&["wave", "hello", "hi", "hey", "morning", "yo"]) {
+            Some((Mode::Wave, 2.5, "HI HUMAN! ♥"))
+        } else if any(&["love", "cute", "good", "best", "pretty", "beautiful", "adorable", "thanks", "thank"]) {
+            self.st.joy = (self.st.joy + 6.0).min(100.0);
+            self.gain(1.0);
+            Some((Mode::SlowBlink, 3.0, "♥ ♥ ♥"))
+        } else if any(&["bad", "naughty", "no", "stupid", "dumb"]) {
+            Some((Mode::Sad, 3.0, "...SORRY :("))
+        } else if any(&["zoom", "zoomies", "run"]) {
+            self.say("ZOOMIES!!!", 2.0);
+            self.fun = Fun::Zoomies { until: now + 6.0, dir: -1 };
+            self.set_mode(Mode::Idle, 0.0);
+            return;
+        } else if any(&["wake", "awake", "up"]) {
+            Some((Mode::Stretch, 3.0, "*BIG STRETCH*"))
+        } else if any(&["blink"]) {
+            Some((Mode::SlowBlink, 3.0, "*SLOW BLINK* ♥"))
+        } else if any(&["how", "status", "stats", "feeling", "mood"]) {
+            self.act(Act::Stats, now);
+            return;
+        } else {
+            None
+        };
+        if let Some((m, d, line)) = m {
+            if self.busy() {
+                self.end_fun();
+            }
+            self.nav = None;
+            self.set_mode(m, d);
+            self.say(line, 2.5);
+            match m {
+                Mode::Meow | Mode::Wave => self.sound(Snd::Meow),
+                Mode::Sad => self.sound(Snd::Sad),
+                Mode::Spin | Mode::Hop => self.sound(Snd::Boing),
+                Mode::SlowBlink => self.sound(Snd::Purr),
+                _ => {}
+            }
+            return;
+        }
+        // no idea: tilt head, keep it as a note if it looks like one
+        self.set_mode(Mode::Curious, 2.5);
+        self.say_one(&["MRRP? I DON'T\nGET IT :3", "?? *HEAD TILT*", "HUH? TRY\n\"COME HERE\""], 3.0);
+        self.sound(Snd::Mew);
+    }
+
+    pub(super) fn remember(&mut self, what: &str, now: f64) {
+        let what: String = what.chars().take(500).collect();
+        if self.st.notes.iter().any(|(_, n)| n == &what) {
+            self.say("I ALREADY KNOW\nTHAT ONE ★", 2.5);
+            return;
+        }
+        self.st.notes.push((now, what));
+        if self.st.notes.len() > 200 {
+            self.st.notes.remove(0);
+        }
+        self.st.save_memory();
+        self.say_one(&["GOT IT! I'LL\nREMEMBER ♥", "NOTED ★\n*FILES IT AWAY*", "SAVED IN MY\nLITTLE BRAIN ♥"], 3.0);
+        self.set_mode(Mode::Happy, 1.5);
+        self.sound(Snd::Chirp);
+        self.gain(1.0);
+    }
+
+    /// Fire reminders that are due (once a second is plenty).
+    pub(super) fn step_reminders(&mut self, now: f64) {
+        if self.st.reminders.iter().all(|r| r.0 > now) {
+            return;
+        }
+        let (due, keep): (Vec<(f64, String)>, Vec<(f64, String)>) = std::mem::take(&mut self.st.reminders).into_iter().partition(|r| r.0 <= now);
+        self.st.reminders = keep;
+        self.st.save_memory();
+        for (_, what) in due {
+            let late = what.ends_with('★');
+            let line = if late { what.clone() } else { format!("REMINDER! ★\n{}", wrap(&what, 22, 3)) };
+            self.queue.push_front((line, 10.0));
+            self.bubble = None;
+            self.fx.push(Fx::Notify(format!("⏰ {what}")));
+            self.sound(Snd::Chime);
+            if self.busy() {
+                self.end_fun();
+            }
+            self.nav = None;
+            self.set_mode(Mode::Attention, 4.0);
+        }
+    }
+
+    // ------------------------------------------------------------ clipboard
+
+    /// You copied something. Keep it (RAM only) and maybe offer a hand.
+    pub fn on_clip(&mut self, text: String, now: f64) {
+        let text = if text.len() > 20_000 { return } else { text };
+        let trimmed = text.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        if trimmed == self.last_set_clip.trim() {
+            self.last_set_clip.clear();
+            return;
+        }
+        self.clip_hist.retain(|c| c != &trimmed);
+        self.clip_hist.push_front(trimmed.clone());
+        self.clip_hist.truncate(25);
+        self.copies += 1;
+        if !self.st.clip_helper || self.quiet() || self.focus_until.is_some() || self.hidden_until > 0.0 || now - self.last_clip_react < 6.0 {
+            return;
+        }
+        let Some(a) = crate::utils::transmute(&trimmed, self.tz_offset) else {
+            // nothing to fix: sometimes she just sniffs it
+            if self.interruptible() && self.rng.chance(0.15) {
+                self.last_clip_react = now;
+                self.set_mode(Mode::Sniff, 1.5);
+                if trimmed.starts_with("http") && !trimmed.contains(char::is_whitespace) {
+                    self.say("SAVE THIS LINK\nFOR LATER?", 5.0);
+                    self.bubble_act = Some((BubbleAct::Note(trimmed), self.t + self.secs(5.0) as u64));
+                }
+            }
+            return;
+        };
+        self.last_clip_react = now;
+        let (line, act) = match a.kind {
+            "CLEAN URL" => ("THAT LINK HAS\nTRACKERS! EW", Some(BubbleAct::Copy(a.output.clone(), "CLEAN LINK\nCOPIED ✓"))),
+            "JSON PRETTY" => ("MESSY JSON!", Some(BubbleAct::Copy(a.output.clone(), "PRETTY JSON\nCOPIED ✓"))),
+            "JSON MINIFY" => ("BIG JSON!", Some(BubbleAct::Copy(a.output.clone(), "MINIFIED\nCOPIED ✓"))),
+            "JWT" => ("A JWT! WANT\nTO PEEK INSIDE?", Some(BubbleAct::Copy(a.output.clone(), "DECODED JWT\nCOPIED ✓"))),
+            "BASE64" => ("SECRET CODE!\n(BASE64)", Some(BubbleAct::Copy(a.output.clone(), "DECODED\nCOPIED ✓"))),
+            "EPOCH" | "ISO TIME" => ("THAT'S A TIME!", None),
+            "CRON" => ("A CRON! ★", None),
+            "COLOR" => ("OOH A COLOR!\nLOOK AT ME ★", None),
+            _ => return,
+        };
+        self.nav = None;
+        if self.interruptible() || self.mode == Mode::Sleep {
+            self.set_mode(Mode::Sniff, 1.2);
+        }
+        self.sound(Snd::Mew);
+        match act {
+            Some(act) => {
+                let label = match &act {
+                    BubbleAct::Copy(..) => "",
+                    BubbleAct::Note(_) => "",
+                };
+                let _ = label;
+                self.say(line, 10.0);
+                self.bubble_act = Some((act, self.t + self.secs(10.0) as u64));
+            }
+            None => {
+                let preview = wrap(&a.output, 24, 3);
+                self.say(&format!("{line}\n{preview}"), 6.0);
+                if let Some(c) = a.color {
+                    art::set_custom(Some(c));
+                    self.swatch_until = now + 12.0;
+                }
+            }
+        }
+    }
+
+    /// The bubble's button label, if she's offering something.
+    pub(super) fn bubble_button(&self) -> Option<&'static str> {
+        let (a, until) = self.bubble_act.as_ref()?;
+        if self.t >= *until {
+            return None;
+        }
+        Some(match a {
+            BubbleAct::Copy(_, d) if d.starts_with("CLEAN") => "Clean it",
+            BubbleAct::Copy(_, d) if d.starts_with("PRETTY") => "Prettify",
+            BubbleAct::Copy(_, d) if d.starts_with("MINI") => "Minify",
+            BubbleAct::Copy(..) => "Decode",
+            BubbleAct::Note(_) => "Remember it ♥",
+        })
+    }
+
+    pub(super) fn bubble_click(&mut self, now: f64) {
+        let Some((a, _)) = self.bubble_act.take() else { return };
+        match a {
+            BubbleAct::Copy(out, done) => {
+                self.last_set_clip = out.clone();
+                self.fx.push(Fx::Copy(out));
+                self.say(done, 2.5);
+                self.set_mode(Mode::Happy, 1.5);
+                self.sound(Snd::Tada);
+                self.gain(1.0);
+            }
+            BubbleAct::Note(n) => self.remember(&n, now),
+        }
+    }
+
+    /// Copy one of the clipboard-history items back (from the panel).
+    pub(super) fn clip_restore(&mut self, i: usize) {
+        if let Some(c) = self.clip_hist.get(i).cloned() {
+            self.last_set_clip = c.clone();
+            self.fx.push(Fx::Copy(c));
+            self.say("COPIED AGAIN ✓", 2.0);
+        }
+    }
+
+    /// Ctrl+Alt+R: remember whatever is on the clipboard.
+    pub(super) fn remember_clip(&mut self, now: f64) {
+        match self.clip_hist.front().cloned() {
+            Some(c) => self.remember(&c, now),
+            None => self.say("COPY SOMETHING\nFIRST ★", 2.5),
+        }
+    }
+
+    // ------------------------------------------------------------ browsing
+
+    /// The focused window's title changed (every few seconds).
+    pub fn on_title(&mut self, title: &str, now: f64) {
+        if title == self.title {
+            return;
+        }
+        let low = title.to_lowercase();
+        let feed = ["youtube", "reddit", "twitter", " / x", "instagram", "tiktok", "facebook", "netflix", "twitch"];
+        let was_feed = feed.iter().any(|f| self.title.to_lowercase().contains(f));
+        let is_feed = feed.iter().any(|f| low.contains(f));
+        if is_feed && !was_feed {
+            self.feed_since = now;
+        } else if !is_feed {
+            self.feed_since = 0.0;
+        }
+        self.title = title.to_string();
+        if !self.interruptible() || self.quiet() || self.focus_until.is_some() || now - self.last_title_react < 300.0 {
+            return;
+        }
+        if (low.contains("netflix") || low.contains("youtube") || low.contains("prime video")) && self.rng.chance(0.25) {
+            self.last_title_react = now;
+            self.say_one(&["OOH WHAT ARE\nWE WATCHING?", "*WATCHES WITH\nYOU* ♥", "MOVIE NIGHT? ★"], 4.0);
+            self.stance = Body::Loaf;
+            self.set_mode(Mode::Look, 4.0);
+        } else if (low.contains("stack overflow") || low.contains("stackoverflow")) && self.rng.chance(0.3) {
+            self.last_title_react = now;
+            self.say_one(&["STUCK? EXPLAIN\nIT TO ME ★", "I BELIEVE\nIN YOU ♥"], 4.0);
+            self.set_mode(Mode::Curious, 2.0);
+        } else if low.contains("amazon") && self.rng.chance(0.2) {
+            self.last_title_react = now;
+            self.say("ARE WE BUYING\nME A BOX? ♥", 4.0);
+            self.set_mode(Mode::Happy, 1.5);
+        }
+    }
+
+    pub(super) fn step_browsing(&mut self, now: f64) {
+        if self.feed_since > 0.0 && now - self.feed_since > 25.0 * 60.0 && self.interruptible() && !self.quiet() {
+            self.feed_since = now;
+            self.say_one(&["THAT'S A LOT\nOF SCROLLING..", "DOOMSCROLL\nCHECK ★ BREAK?", "EYES NEED A\nREST FROM\nTHE FEED ♥"], 5.0);
+            self.set_mode(Mode::Attention, 3.0);
+            self.sound(Snd::Mew);
+        }
+    }
+}
+
+fn strip_any<'a>(t: &'a str, ps: &[&str]) -> Option<&'a str> {
+    ps.iter().find_map(|p| t.strip_prefix(p))
+}
+
+/// The same tail of the original (non-lowercased) text.
+fn raw_tail(raw: &str, lower_tail: &str) -> String {
+    let raw = raw.trim().trim_end_matches(['.', '!']);
+    let n = lower_tail.chars().count();
+    let total = raw.chars().count();
+    raw.chars().skip(total.saturating_sub(n)).collect()
+}
+
+fn hhmm(t: f64, tz: i64) -> String {
+    let l = (t as i64 + tz).rem_euclid(86400);
+    format!("{:02}:{:02}", l / 3600, (l % 3600) / 60)
+}
+
+/// "stretch in 20 min" / "call mom at 15:30" / "in 2 hours to eat" -> (due, what).
+pub fn parse_when(s: &str, now: f64, tz: i64) -> Option<(f64, String)> {
+    let words: Vec<&str> = s.split_whitespace().collect();
+    let lw: Vec<String> = words.iter().map(|w| w.to_lowercase().trim_matches([',', '.']).to_string()).collect();
+    for i in 0..lw.len() {
+        if lw[i] == "in" || lw[i] == "after" {
+            // in N unit / in a minute / in half an hour
+            let (n, unit_at) = match lw.get(i + 1).map(|s| s.as_str()) {
+                Some("a") | Some("an") | Some("one") => (1.0, i + 2),
+                Some("half") => (0.5, i + 3),
+                Some(x) => {
+                    let num: String = x.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+                    let unit_inline: String = x.chars().skip_while(|c| c.is_ascii_digit() || *c == '.').collect();
+                    match num.parse::<f64>() {
+                        Ok(v) if !unit_inline.is_empty() => {
+                            let secs = unit_secs(&unit_inline)?;
+                            let what = join_except(&words, i, i + 2);
+                            return Some((now + v * secs, what));
+                        }
+                        Ok(v) => (v, i + 2),
+                        Err(_) => continue,
+                    }
+                }
+                None => continue,
+            };
+            let unit = lw.get(unit_at).map(|s| s.as_str()).unwrap_or("min");
+            let Some(secs) = unit_secs(unit) else { continue };
+            let what = join_except(&words, i, unit_at + 1);
+            return Some((now + n * secs, what));
+        }
+        if lw[i] == "at" {
+            let x = lw.get(i + 1)?;
+            let pm = x.ends_with("pm") || lw.get(i + 2).map(|s| s == "pm").unwrap_or(false);
+            let am = x.ends_with("am") || lw.get(i + 2).map(|s| s == "am").unwrap_or(false);
+            let core = x.trim_end_matches("pm").trim_end_matches("am");
+            let (h, m) = match core.split_once(':') {
+                Some((h, m)) => (h.parse::<i64>().ok()?, m.parse::<i64>().ok()?),
+                None => (core.parse::<i64>().ok()?, 0),
+            };
+            let h = if pm && h < 12 { h + 12 } else if am && h == 12 { 0 } else { h };
+            if !(0..24).contains(&h) || !(0..60).contains(&m) {
+                return None;
+            }
+            let local = now as i64 + tz;
+            let day0 = local - local.rem_euclid(86400);
+            let mut due = day0 + h * 3600 + m * 60 - tz;
+            if (due as f64) <= now {
+                due += 86400;
+            }
+            let end = if lw.get(i + 2).map(|s| s == "pm" || s == "am").unwrap_or(false) { i + 3 } else { i + 2 };
+            return Some((due as f64, join_except(&words, i, end)));
+        }
+    }
+    None
+}
+
+fn unit_secs(u: &str) -> Option<f64> {
+    let u = u.trim_matches([',', '.']);
+    Some(match u {
+        "s" | "sec" | "secs" | "second" | "seconds" => 1.0,
+        "m" | "min" | "mins" | "minute" | "minutes" => 60.0,
+        "h" | "hr" | "hrs" | "hour" | "hours" => 3600.0,
+        _ => return None,
+    })
+}
+
+fn join_except(words: &[&str], a: usize, b: usize) -> String {
+    let v: Vec<&str> = words.iter().enumerate().filter(|(i, _)| *i < a || *i >= b).map(|(_, w)| *w).collect();
+    v.join(" ").trim_start_matches("to ").trim().trim_end_matches(['.', ',']).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn when_parsing() {
+        let now = 1_000_000.0;
+        let (d, w) = parse_when("stretch in 20 min", now, 0).unwrap();
+        assert_eq!(d, now + 1200.0);
+        assert_eq!(w, "stretch");
+        let (d, w) = parse_when("in 2 hours to drink water", now, 0).unwrap();
+        assert_eq!(d, now + 7200.0);
+        assert_eq!(w, "drink water");
+        let (d, _) = parse_when("call mom in 5m", now, 0).unwrap();
+        assert_eq!(d, now + 300.0);
+        let (d, w) = parse_when("call mom at 15:30", 0.0, 0).unwrap();
+        assert_eq!(d, 15.0 * 3600.0 + 1800.0);
+        assert_eq!(w, "call mom");
+        assert!(parse_when("whenever", now, 0).is_none());
+    }
+}

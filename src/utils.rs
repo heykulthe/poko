@@ -89,6 +89,8 @@ pub fn clipboard_set(text: &str) -> bool {
 
 pub enum Job {
     Alchemy,
+    /// "Tell Poko…" as a native dialog (when the built-in bar can't get the keyboard)
+    Tell,
     Prompt { title: String },
     Ocr,
     StashScreens,
@@ -98,6 +100,7 @@ pub enum Job {
 pub enum JobResult {
     Alchemy(Option<Alchemy>),
     Prompt { text: Option<String>, title: String },
+    Tell(Option<String>),
     Ocr(Result<String, String>),
     Stash(Result<(usize, PathBuf), String>),
 }
@@ -112,6 +115,7 @@ pub fn spawn(job: Job, tz: i64, tx: Sender<JobResult>) {
                 a
             })),
             Job::Prompt { title } => JobResult::Prompt { text: prompt("Poko: save your train of thought (1 line)"), title },
+            Job::Tell => JobResult::Tell(prompt("Tell Poko… (come here, follow me, remind me to … in 10 min)")),
             Job::Ocr => JobResult::Ocr(ocr()),
             Job::StashScreens => JobResult::Stash(stash_screens(tz)),
             Job::StashCopied => JobResult::Stash(stash_copied(tz)),

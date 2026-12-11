@@ -35,12 +35,14 @@ pub enum Hit {
 pub struct PanelState {
     pub tab: usize,
     pub hover: (f32, f32),
+    /// rows scrolled in long lists (clipboard, memory)
+    pub scroll: usize,
     pub(super) hits: Vec<((f32, f32, f32, f32), Hit)>,
 }
 
 impl Default for PanelState {
     fn default() -> Self {
-        PanelState { tab: 0, hover: (-1.0, -1.0), hits: Vec::new() }
+        PanelState { tab: 0, hover: (-1.0, -1.0), scroll: 0, hits: Vec::new() }
     }
 }
 
@@ -52,13 +54,17 @@ impl PanelState {
     }
 }
 
-const TABS: [(&str, &str, u32); 6] = [
+pub const TAB_CLIP: usize = 1;
+
+const TABS: [(&str, &str, u32); 8] = [
     ("Home", "home", 0x007aff),
-    ("Play", "paw", 0xff9500),
+    ("Clipboard", "doc", 0xaf52de),
+    ("Memory", "spark", 0xff9500),
     ("Wellness", "heart", 0xff2d55),
-    ("Tools", "spark", 0xaf52de),
+    ("Tools", "bolt", 0x5856d6),
     ("Appearance", "brush", 0x30b0c7),
     ("Settings", "gear", 0x8e8e93),
+    ("Shortcuts", "text", 0x34c759),
 ];
 
 fn card(ui: &mut Ui, x: f32, y: f32, w: f32, h: f32) {
@@ -199,22 +205,26 @@ impl Brain {
 
         // ---------------- content
         let (title, sub) = match st.tab {
-            0 => ("Home", "Poko lives on her own. Here's how she's doing."),
-            1 => ("Play", "Play together. The rest of the time she entertains herself."),
-            2 => ("Wellness", "Little rituals so you don't burn out."),
-            3 => ("Tools", "Handy desk magic, one click away."),
-            4 => ("Appearance", "Make Poko yours."),
-            _ => ("Settings", "Breaks, reminders and behaviour."),
+            0 => ("Home", "Poko lives on her own. Hover over her to play."),
+            1 => ("Clipboard", "What you copied lately. Kept in memory only, never saved."),
+            2 => ("Memory", "Things you asked her to remember, and reminders."),
+            3 => ("Wellness", "Little rituals so you don't burn out."),
+            4 => ("Tools", "Handy desk magic, one click away."),
+            5 => ("Appearance", "Make Poko yours."),
+            6 => ("Settings", "Breaks, reminders and behaviour."),
+            _ => ("Shortcuts", "Talk to her and play, without any menus."),
         };
         ui.text(title, CX, 22.0, 24.0, Weight::Semibold, TEXT);
         ui.text(sub, CX, 54.0, 13.0, Weight::Regular, SEC);
         match st.tab {
             0 => self.page_home(ui, st, now),
-            1 => self.page_play(ui, st),
-            2 => self.page_well(ui, st),
-            3 => self.page_tools(ui, st),
-            4 => self.page_look(ui, st, now),
-            _ => self.page_settings(ui, st),
+            1 => self.page_clip(ui, st),
+            2 => self.page_memory(ui, st, now),
+            3 => self.page_well(ui, st),
+            4 => self.page_tools(ui, st),
+            5 => self.page_look(ui, st, now),
+            6 => self.page_settings(ui, st),
+            _ => self.page_keys(ui),
         }
     }
 
@@ -282,18 +292,134 @@ impl Brain {
             ui.text(&format!("{:.0}%", v), CX + 444.0, y, 12.0, Weight::Medium, SEC);
         }
 
-        card(ui, CX, 408.0, CW, 96.0);
-        ui.text("Quick actions", CX + 20.0, 422.0, 13.5, Weight::Semibold, TEXT);
-        let dog = self.is_dog();
-        let acts: [(&str, Act); 4] = [
-            ("Give treat", Act::Treat),
-            (if dog { "Turn into cat" } else { "Turn into dog" }, Act::Transform),
-            (if self.quiet() { "Wake up" } else { "Quiet 1 hour" }, if self.quiet() { Act::Wake } else { Act::Quiet }),
-            ("Talk to me", Act::Talk),
-        ];
-        for (i, (l, a)) in acts.iter().enumerate() {
-            button(ui, st, l, CX + 20.0 + i as f32 * 118.0, 454.0, 110.0, false, *a);
+        card(ui, CX, 408.0, CW, 100.0);
+        ui.text_mid("Activity", CX + 20.0, 408.0, 48.0, 13.5, Weight::Semibold, TEXT);
+        segmented(
+            ui,
+            st,
+            CX + 164.0,
+            418.0,
+            320.0,
+            &[("Chill", Act::SetActivity(0)), ("Normal", Act::SetActivity(1)), ("Playful", Act::SetActivity(2)), ("Hyper", Act::SetActivity(3))],
+            self.st.activity.min(3) as usize,
+        );
+        ui.hline(CX + 20.0, 456.0, CW - 40.0, BORDER);
+        ui.text_mid("Explores the screen", CX + 20.0, 456.0, 52.0, 12.5, Weight::Medium, TEXT);
+        switch(ui, st, CX + 182.0, 470.0, self.st.roam, Act::ToggleRoam);
+        ui.text_mid("Clipboard helper", CX + 262.0, 456.0, 52.0, 12.5, Weight::Medium, TEXT);
+        switch(ui, st, CX + CW - 62.0, 470.0, self.st.clip_helper, Act::ToggleHelper);
+    }
+
+    fn page_clip(&self, ui: &mut Ui, st: &mut PanelState) {
+        let n = self.clip_hist.len();
+        if n == 0 {
+            card(ui, CX, 84.0, CW, 120.0);
+            ui.text("Nothing copied yet", CX + 20.0, 104.0, 15.0, Weight::Semibold, TEXT);
+            ui.text("Copy some text anywhere and it shows up here.", CX + 20.0, 130.0, 12.5, Weight::Regular, SEC);
+            ui.text("Links with trackers, JSON, timestamps, JWTs and colours get a helping paw.", CX + 20.0, 150.0, 12.5, Weight::Regular, SEC);
+            ui.text("Passwords from password managers are skipped.", CX + 20.0, 170.0, 12.5, Weight::Regular, SEC);
+            return;
         }
+        let rows = 7usize;
+        let start = st.scroll.min(n.saturating_sub(rows));
+        card(ui, CX, 84.0, CW, rows.min(n) as f32 * 52.0);
+        for (k, c) in self.clip_hist.iter().enumerate().skip(start).take(rows) {
+            let y = 84.0 + (k - start) as f32 * 52.0;
+            let one: String = c.split_whitespace().collect::<Vec<_>>().join(" ");
+            let mut line: String = one.chars().take(62).collect();
+            if one.chars().count() > 62 {
+                line.push('…');
+            }
+            let kind = if c.starts_with("http") { "Link" } else if c.contains('\n') { "Text · several lines" } else { "Text" };
+            ui.text(&line, CX + 20.0, y + 9.0, 13.0, Weight::Medium, TEXT);
+            ui.text(&format!("{kind} · {} chars", c.chars().count()), CX + 20.0, y + 28.0, 11.0, Weight::Regular, SEC);
+            button(ui, st, "Copy", CX + CW - 86.0, y + 12.0, 66.0, k == 0, Act::ClipCopy(k));
+            if k + 1 < start + rows.min(n) {
+                ui.hline(CX + 20.0, y + 52.0, CW - 40.0, BORDER);
+            }
+        }
+        let y = 84.0 + rows.min(n) as f32 * 52.0 + 12.0;
+        if n > rows {
+            ui.text(&format!("{}–{} of {n} · scroll for more", start + 1, (start + rows).min(n)), CX + 4.0, y + 6.0, 11.5, Weight::Regular, SEC);
+        }
+        button(ui, st, "Clear history", CX + CW - 120.0, y, 120.0, false, Act::ClearClips);
+        button(ui, st, "Remember latest", CX + CW - 268.0, y, 140.0, false, Act::RememberClip);
+    }
+
+    fn page_memory(&self, ui: &mut Ui, st: &mut PanelState, now: f64) {
+        // reminders
+        let rem = &self.st.reminders;
+        let rh = (rem.len().clamp(1, 3)) as f32 * 40.0 + 40.0;
+        card(ui, CX, 84.0, CW, rh);
+        ui.text("Reminders", CX + 20.0, 96.0, 13.5, Weight::Semibold, TEXT);
+        if rem.is_empty() {
+            ui.text("None. Try Ctrl+Alt+Space → “remind me to stretch in 20 min”.", CX + 20.0, 128.0, 12.0, Weight::Regular, SEC);
+        }
+        for (i, (due, what)) in rem.iter().enumerate().take(3) {
+            let y = 120.0 + i as f32 * 40.0;
+            let mins = ((due - now) / 60.0).ceil().max(0.0) as i64;
+            let when = if mins < 90 { format!("in {mins} min") } else { format!("in {}h {}m", mins / 60, mins % 60) };
+            ui.circle(CX + 28.0, y + 16.0, 4.0, 0xff9500);
+            let t: String = what.chars().take(48).collect();
+            ui.text(&t, CX + 42.0, y + 6.0, 13.0, Weight::Medium, TEXT);
+            ui.text(&when, CX + CW - 170.0, y + 7.0, 12.0, Weight::Regular, SEC);
+            button(ui, st, "Remove", CX + CW - 88.0, y + 2.0, 72.0, false, Act::RemindDel(i));
+        }
+        // notes
+        let y0 = 84.0 + rh + 12.0;
+        let notes = &self.st.notes;
+        let rows = (((PH as f32 - 24.0 - y0 - 40.0) / 40.0) as usize).max(1);
+        let n = notes.len();
+        let start = st.scroll.min(n.saturating_sub(rows));
+        let h = rows.min(n.max(1)) as f32 * 40.0 + 40.0;
+        card(ui, CX, y0, CW, h);
+        ui.text(&format!("She remembers ({n})"), CX + 20.0, y0 + 12.0, 13.5, Weight::Semibold, TEXT);
+        if n == 0 {
+            ui.text("Nothing yet. Say “remember the wifi password is on the fridge”.", CX + 20.0, y0 + 44.0, 12.0, Weight::Regular, SEC);
+        }
+        // newest first
+        for (k, i) in (0..n).rev().skip(start).take(rows).enumerate() {
+            let (t, txt) = &notes[i];
+            let y = y0 + 36.0 + k as f32 * 40.0;
+            let line: String = txt.chars().take(58).collect();
+            ui.text(&line, CX + 20.0, y + 4.0, 13.0, Weight::Medium, TEXT);
+            let days = ((now - t) / 86400.0).floor() as i64;
+            let ago = match days {
+                0 => "today".to_string(),
+                1 => "yesterday".to_string(),
+                d => format!("{d} days ago"),
+            };
+            ui.text(&ago, CX + 20.0, y + 22.0, 10.5, Weight::Regular, SEC);
+            let hov = st.hit((CX + CW - 52.0, y + 2.0, 32.0, 28.0), Hit::Do(Act::NoteDel(i)));
+            ui.circle(CX + CW - 36.0, y + 16.0, 11.0, if hov { 0xffd9d6 } else { FILL });
+            ui.text_mid("×", CX + CW - 41.0, y + 2.0, 28.0, 15.0, Weight::Medium, if hov { RED } else { SEC });
+        }
+    }
+
+    fn page_keys(&self, ui: &mut Ui) {
+        let m = if cfg!(target_os = "macos") { "Ctrl + Option" } else { "Ctrl + Alt" };
+        let rows: [(String, &str); 11] = [
+            ("Hover over Poko".into(), "Her toys pop up: laser, ball, treat, food, outfit, talk"),
+            (format!("{m} + Space"), "Tell Poko something: come here, follow me, remind me…"),
+            (format!("{m} + H"), "Here, kitty! She comes to your cursor"),
+            (format!("{m} + L"), "Laser pointer on / off: she chases it anywhere"),
+            (format!("{m} + V"), "Clipboard history"),
+            (format!("{m} + R"), "Remember what you just copied"),
+            (format!("{m} + P"), "Clipboard magic: clean link, decode, format"),
+            (format!("{m} + S"), "Copy text from the screen (OCR)"),
+            (format!("{m} + F"), "Focus session on / off"),
+            ("Drag / throw".into(), "Put her on a window, or fling her across"),
+            ("Click · scroll · double-click".into(), "Pet · chin scratches · boop"),
+        ];
+        card(ui, CX, 84.0, CW, rows.len() as f32 * 35.0 + 8.0);
+        for (i, (k, d)) in rows.iter().enumerate() {
+            let y = 88.0 + i as f32 * 35.0;
+            let kw = ui.text_w(k, 12.0, Weight::Semibold) + 18.0;
+            ui.rrect(CX + 16.0, y + 5.0, kw, 24.0, 6.0, FILL);
+            ui.text_mid(k, CX + 25.0, y + 5.0, 24.0, 12.0, Weight::Semibold, TEXT);
+            ui.text_mid(d, CX + 28.0 + kw, y + 5.0, 24.0, 12.0, Weight::Regular, SEC);
+        }
+        ui.text("From a terminal: poko tell come here · poko do laser", CX + 4.0, PH as f32 - 30.0, 11.5, Weight::Regular, SEC);
     }
 
     fn grid(ui: &mut Ui, st: &mut PanelState, y0: f32, items: &[(&str, String, &str, u32, Act)]) {
@@ -303,29 +429,6 @@ impl Brain {
             let y = y0 + (i / 3) as f32 * 64.0;
             tile(ui, st, x, y, w, t);
         }
-    }
-
-    fn page_play(&self, ui: &mut Ui, st: &mut PanelState) {
-        let dog = self.is_dog();
-        let items: Vec<(&str, String, &str, u32, Act)> = vec![
-            ("Laser chase", "Chases your cursor".into(), "spark", 0xff3b30, Act::Laser),
-            ("Feather wand", "Wave it over Poko".into(), "leaf", 0xff9500, Act::Feather),
-            (if dog { "Catch bones" } else { "Catch the fish" }, "Click as they fall".into(), "fish", 0x007aff, Act::Fish),
-            ("Hide & seek", "Find her on screen".into(), "eye", 0x5856d6, Act::Hide),
-            (if dog { "Ball" } else { "Yarn ball" }, "Pounce practice".into(), "paw", 0xaf52de, Act::Yarn),
-            ("Cardboard box", "If it fits, it sits".into(), "box", 0xa2845e, Act::Box),
-            (if dog { "Bacon!" } else { "Catnip" }, "Instant zoomies".into(), "bolt", 0x34c759, Act::Catnip),
-            ("Belly rub", if dog { "Always welcome" } else { "Maybe a trap" }.into(), "heart", 0xff2d55, Act::Belly),
-            ("Brush fur", "Hold & rub over her".into(), "brush", 0x30b0c7, Act::Brush),
-            ("Bath time", "She will hate it".into(), "drop", 0x32ade6, Act::Bath),
-            ("High five", "Click her paw".into(), "paw", 0xff9f0a, Act::HighFive),
-            ("Slow blink", if dog { "I love you, in dog" } else { "I love you, in cat" }.into(), "heart", 0xff375f, Act::SlowBlink),
-            (if dog { "Steak" } else { "Tuna can" }, "Her favourite".into(), "fish", 0x64d2ff, Act::Tuna),
-            ("Milk bowl", "Lap lap lap".into(), "drop", 0x8e8e93, Act::Milk),
-            ("Treat", "Small, tasty, loved".into(), "heart", 0xff9f0a, Act::Treat),
-            ("Gremlin fight", "Boss battle!".into(), "bolt", 0x5e5ce6, Act::Gremlin),
-        ];
-        Self::grid(ui, st, 84.0, &items);
     }
 
     fn page_well(&self, ui: &mut Ui, st: &mut PanelState) {
@@ -503,7 +606,7 @@ impl Brain {
             &[("3 min", Act::SetLen(0)), ("5 min", Act::SetLen(1)), ("10 min", Act::SetLen(2)), ("15 min", Act::SetLen(3))],
             len,
         );
-        button(ui, st, "Move to corner", CX, 472.0, 140.0, false, Act::Home);
+        button(ui, st, "Call her home", CX, 472.0, 140.0, false, Act::Home);
         button(ui, st, "Hide 30 min", CX + 148.0, 472.0, 120.0, false, Act::Hide30);
         let hov = st.hit((CX + CW - 120.0, 472.0, 120.0, 28.0), Hit::Do(Act::Quit));
         ui.rrect(CX + CW - 120.0, 472.0, 120.0, 28.0, 8.0, if hov { 0xffd9d6 } else { FILL });
@@ -517,6 +620,7 @@ impl Brain {
         match hit {
             Some(Hit::Tab(i)) => {
                 st.tab = i;
+                st.scroll = 0;
                 true
             }
             Some(Hit::Do(a)) => {

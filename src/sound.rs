@@ -1,6 +1,7 @@
-//! Procedurally synthesised cat noises, written once as tiny WAVs and played
-//! through the OS's own player (afplay / pw-play / paplay / aplay), so Poko
-//! never links an audio stack or keeps one in memory.
+//! Poko's voice: small recorded clips (8-bit mu-law, 16 kHz, bundled in the
+//! binary) with procedurally synthesised fallbacks. Each sound is written once
+//! as a tiny WAV and played through the OS's own player (afplay / pw-play /
+//! paplay / aplay), so Poko never links an audio stack or keeps one in memory.
 
 use std::f32::consts::PI;
 use std::path::{Path, PathBuf};
@@ -15,7 +16,93 @@ pub enum Snd {
     Purr,
     Chatter,
     Sneeze,
+    Yawn,
+    Sad,
+    Grumble,
+    Excited,
+    Crunch,
+    Lap,
+    Whoosh,
+    Thump,
+    Boing,
+    Squeak,
+    Bell,
+    Pop,
+    Chime,
+    Splash,
+    Rustle,
+    Zoom,
+    Kiss,
+    Tada,
 }
+
+macro_rules! clips {
+    ($($n:ident),*) => {
+        const CLIPS: &[(&str, &[u8])] = &[$((stringify!($n), include_bytes!(concat!("../assets/sfx/", stringify!($n), ".ul")))),*];
+    };
+}
+clips!(
+    meow1, meow2, meow3, mew1, mew2, chirp1, chirp2, hiss, purr, chatter, sneeze_cat, yawn_cat, sad_cat, grumble_cat,
+    bark1, bark2, bark3, yip1, yip2, boof, growl, pant, whine, sneeze_dog, yawn_dog, excited_dog, crunch, lap, whoosh,
+    thump, boing, squeak, bell, pop, chime, splash, rustle, zoom, kiss, tada
+);
+
+/// Recorded variants for a sound, cat or dog.
+fn variants(s: Snd, dog: bool) -> &'static [&'static str] {
+    use Snd::*;
+    match (s, dog) {
+        (Meow, false) => &["meow1", "meow2", "meow3"],
+        (Meow, true) => &["bark1", "bark2", "bark3"],
+        (Mew, false) => &["mew1", "mew2"],
+        (Mew, true) => &["yip1", "yip2"],
+        (Chirp, false) => &["chirp1", "chirp2"],
+        (Chirp, true) => &["boof", "yip1"],
+        (Hiss, false) => &["hiss"],
+        (Hiss, true) | (Grumble, true) => &["growl"],
+        (Purr, false) => &["purr"],
+        (Purr, true) => &["pant"],
+        (Chatter, false) => &["chatter"],
+        (Chatter, true) | (Excited, true) => &["excited_dog"],
+        (Excited, false) => &["chirp1", "mew2"],
+        (Sneeze, false) => &["sneeze_cat"],
+        (Sneeze, true) => &["sneeze_dog"],
+        (Yawn, false) => &["yawn_cat"],
+        (Yawn, true) => &["yawn_dog"],
+        (Sad, false) => &["sad_cat"],
+        (Sad, true) => &["whine"],
+        (Grumble, false) => &["grumble_cat"],
+        (Crunch, _) => &["crunch"],
+        (Lap, _) => &["lap"],
+        (Whoosh, _) => &["whoosh"],
+        (Thump, _) => &["thump"],
+        (Boing, _) => &["boing"],
+        (Squeak, _) => &["squeak"],
+        (Bell, _) => &["bell"],
+        (Pop, _) => &["pop"],
+        (Chime, _) => &["chime"],
+        (Splash, _) => &["splash"],
+        (Rustle, _) => &["rustle"],
+        (Zoom, _) => &["zoom"],
+        (Kiss, _) => &["kiss"],
+        (Tada, _) => &["tada"],
+    }
+}
+
+fn clip(name: &str) -> Option<Vec<f32>> {
+    let data = CLIPS.iter().find(|c| c.0 == name)?.1;
+    Some(data.iter().map(|&u| ulaw(u) as f32 / 32768.0).collect())
+}
+
+/// G.711 mu-law -> linear PCM.
+fn ulaw(u: u8) -> i16 {
+    let u = !u;
+    let exp = (u >> 4) & 7;
+    let mant = (u & 0x0f) as i32;
+    let s = (((mant << 3) + 0x84) << exp) - 0x84;
+    if u & 0x80 != 0 { -s as i16 } else { s as i16 }
+}
+
+const CLIP_SR: u32 = 16000;
 
 const SR: u32 = 22050;
 
@@ -203,11 +290,16 @@ fn synth_dog(s: Snd) -> Vec<f32> {
             o
         }
         Snd::Sneeze => sneeze(),
+        _ => synth(s),
     }
 }
 
 fn synth(s: Snd) -> Vec<f32> {
     match s {
+        Snd::Yawn | Snd::Sad => meow(0.9, 380.0, 640.0),
+        Snd::Grumble => growl(),
+        Snd::Excited | Snd::Kiss | Snd::Pop | Snd::Squeak | Snd::Bell | Snd::Chime | Snd::Tada => chirp(),
+        Snd::Crunch | Snd::Lap | Snd::Whoosh | Snd::Thump | Snd::Boing | Snd::Splash | Snd::Rustle | Snd::Zoom => sneeze(),
         Snd::Meow => meow(0.55, 470.0, 860.0),
         Snd::Mew => meow(0.28, 700.0, 1150.0),
         Snd::Chirp => chirp(),
@@ -219,6 +311,10 @@ fn synth(s: Snd) -> Vec<f32> {
 }
 
 fn write_wav(path: &Path, samples: &[f32], vol: f32) -> std::io::Result<()> {
+    write_wav_sr(path, samples, vol, SR)
+}
+
+fn write_wav_sr(path: &Path, samples: &[f32], vol: f32, sr: u32) -> std::io::Result<()> {
     let peak = samples.iter().fold(0.0f32, |m, &x| m.max(x.abs())).max(1e-6);
     let g = 0.9 * vol / peak * 32767.0;
     let data_len = samples.len() as u32 * 2;
@@ -229,8 +325,8 @@ fn write_wav(path: &Path, samples: &[f32], vol: f32) -> std::io::Result<()> {
     b.extend_from_slice(&16u32.to_le_bytes());
     b.extend_from_slice(&1u16.to_le_bytes()); // PCM
     b.extend_from_slice(&1u16.to_le_bytes()); // mono
-    b.extend_from_slice(&SR.to_le_bytes());
-    b.extend_from_slice(&(SR * 2).to_le_bytes());
+    b.extend_from_slice(&sr.to_le_bytes());
+    b.extend_from_slice(&(sr * 2).to_le_bytes());
     b.extend_from_slice(&2u16.to_le_bytes());
     b.extend_from_slice(&16u16.to_le_bytes());
     b.extend_from_slice(b"data");
@@ -253,6 +349,7 @@ pub struct Sounds {
     vol: u32,
     noise: Option<Child>,
     noise_on: bool,
+    pick: u32,
 }
 
 /// 30 s of brown noise + soft rain, looped by re-spawning the player.
@@ -286,11 +383,11 @@ impl Sounds {
                 .or_else(|| which("paplay").map(|p| (p, vec![])))
                 .or_else(|| which("aplay").map(|p| (p, vec!["-q"])))
         };
-        Sounds { dir, player, children: Vec::new(), vol: volume, noise: None, noise_on: false }
+        Sounds { dir, player, children: Vec::new(), vol: volume, noise: None, noise_on: false, pick: std::process::id() }
     }
 
-    fn file(&self, s: Snd, dog: bool) -> PathBuf {
-        self.dir.join(format!("{}{:?}-v{}.wav", if dog { "dog-" } else { "" }, s, self.vol).to_lowercase())
+    pub fn set_volume(&mut self, v: u32) {
+        self.vol = v.min(100);
     }
 
     pub fn play(&mut self, s: Snd, dog: bool) {
@@ -299,10 +396,28 @@ impl Sounds {
             return;
         }
         let Some((player, args)) = &self.player else { return };
-        let f = self.file(s, dog);
-        let samples = if dog { synth_dog(s) } else { synth(s) };
-        if !f.exists() && write_wav(&f, &samples, self.vol as f32 / 100.0).is_err() {
-            return;
+        let vs = variants(s, dog);
+        self.pick = self.pick.wrapping_mul(1_103_515_245).wrapping_add(12345);
+        let name = vs[(self.pick >> 16) as usize % vs.len()];
+        // loud clips are normalised to the same peak, short UI blips a bit softer
+        let gain = match s {
+            Snd::Pop | Snd::Whoosh | Snd::Thump | Snd::Zoom | Snd::Rustle => 0.55,
+            Snd::Purr => 0.8,
+            _ => 1.0,
+        } * self.vol as f32 / 100.0;
+        let vol_key = (gain * 100.0).round() as u32;
+        let f = self.dir.join(format!("sfx-{name}-v{vol_key}.wav"));
+        if !f.exists() {
+            let ok = match clip(name) {
+                Some(smp) => write_wav_sr(&f, &smp, gain, CLIP_SR).is_ok(),
+                None => {
+                    let smp = if dog { synth_dog(s) } else { synth(s) };
+                    write_wav(&f, &smp, gain).is_ok()
+                }
+            };
+            if !ok {
+                return;
+            }
         }
         if let Ok(c) = Command::new(player)
             .args(args)
@@ -378,5 +493,27 @@ pub fn notify(msg: &str) {
         std::thread::spawn(move || {
             let _ = child.wait();
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_sound_has_a_clip() {
+        for dog in [false, true] {
+            for s in [Snd::Meow, Snd::Mew, Snd::Chirp, Snd::Hiss, Snd::Purr, Snd::Chatter, Snd::Sneeze, Snd::Yawn, Snd::Sad,
+                Snd::Grumble, Snd::Excited, Snd::Crunch, Snd::Lap, Snd::Whoosh, Snd::Thump, Snd::Boing, Snd::Squeak,
+                Snd::Bell, Snd::Pop, Snd::Chime, Snd::Splash, Snd::Rustle, Snd::Zoom, Snd::Kiss, Snd::Tada]
+            {
+                for n in variants(s, dog) {
+                    let c = clip(n).expect(n);
+                    assert!(c.len() > 1000, "{n} too short");
+                    assert!(c.iter().any(|x| x.abs() > 0.05), "{n} silent");
+                }
+            }
+        }
+        assert_eq!(ulaw(0xff), 0);
     }
 }

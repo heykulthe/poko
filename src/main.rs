@@ -35,6 +35,14 @@ pub enum Ev {
     PanelMotion { x: i32, y: i32 },
     PanelScroll { up: bool },
     PanelClosed,
+    /// the ball sprite: grab, drag, throw
+    ToyDown { rx: i32, ry: i32 },
+    ToyMotion { rx: i32, ry: i32 },
+    ToyUp,
+    /// typing in the "Tell Poko…" bar
+    BarKey(brain::Key),
+    /// you copied some text
+    Clip(String),
 }
 
 /// Pick a pixel size from the usable screen height: 1080p -> 4, 1440p -> 5...
@@ -50,6 +58,8 @@ USAGE: poko [--test] [--reset] [--coat grey|orange|black|arcane] [--sheet FILE.p
        poko watch --port <n>          Poko tells you when localhost:<n> comes up
        poko panel                     open the control panel (starts Poko if needed)
        poko say <text>                make Poko say something
+       poko tell <words...>           tell Poko something: come here, follow me,
+                                      remind me to stretch in 20 min, remember ...
        poko do <action>               trigger anything (bind to a keyboard shortcut!),
                                       e.g. laser, fish, magic, ocr, thought, scroll, tile,
                                       focus, breathe, stretch, hex, gremlin, noise
@@ -58,8 +68,10 @@ USAGE: poko [--test] [--reset] [--coat grey|orange|black|arcane] [--sheet FILE.p
   --reset    forget stats and position, then start
   --sheet F  render a sprite sheet of all of Poko's poses to F (PNG)
 
-Left click = pet, double click = boop, drag = carry Poko around,
-right click (or ctrl+click on macOS) = menu.
+Hover over Poko = her toys (laser, ball, treats, outfits, talk, settings).
+Click = pet, double click = boop, drag = carry (or throw!) her, right click = menu.
+Ctrl+Alt+Space = tell Poko something, Ctrl+Alt+H = come here, Ctrl+Alt+L = laser,
+Ctrl+Alt+V = clipboard history, Ctrl+Alt+R = remember what you copied.
 Config: ";
 
 fn tz_offset() -> i64 {
@@ -196,6 +208,14 @@ fn cli(args: &[String]) -> Option<i32> {
             }
             Some(0)
         }
+        Some("tell") => {
+            let text = args[1..].join(" ");
+            if !ipc_send(&format!("tell {text}")) {
+                eprintln!("poko isn't running");
+                return Some(1);
+            }
+            Some(0)
+        }
         Some("say") => {
             let text = args[1..].join(" ");
             if !ipc_send(&format!("say {text}")) {
@@ -303,6 +323,15 @@ fn main() {
     let mut next_render = Instant::now();
     let mut last_tick_at = Instant::now();
     let mut ticks: u64 = 0;
+    // toys (their own tiny windows) and the "Tell Poko…" bar
+    let mut laser_cv = art::Canvas::new(9, 9, scale.max(3) as usize);
+    let mut ball_cv = art::Canvas::new(12, 12, scale.max(3) as usize);
+    let mut laser_t: u64 = u64::MAX;
+    let mut ball_key = (i32::MIN, false);
+    let mut bar_ui: Option<ui::Ui> = None;
+    let mut bar_dirty = false;
+    let mut last_bar_draw = Instant::now();
+    let mut last_plats = Instant::now() - Duration::from_secs(60);
     if args.iter().any(|a| a == "--panel") {
         brain.fx.push(Fx::Panel);
     }
@@ -342,11 +371,22 @@ fn main() {
                     panel_st.hover = (x as f32 / ps, y as f32 / ps);
                     panel_dirty = true;
                 }
-                Ev::PanelScroll { .. } => {}
+                Ev::PanelScroll { up } => {
+                    panel_st.scroll = if up { panel_st.scroll.saturating_sub(1) } else { (panel_st.scroll + 1).min(200) };
+                    panel_dirty = true;
+                }
                 Ev::PanelClosed => {
                     panel_ui = None;
                     win.close_panel();
                 }
+                Ev::ToyDown { rx, ry } => brain.toy_down(rx, ry, now),
+                Ev::ToyMotion { rx, ry } => brain.toy_motion(rx, ry, now),
+                Ev::ToyUp => brain.toy_up(now),
+                Ev::BarKey(k) => {
+                    brain.bar_key(k, now);
+                    bar_dirty = true;
+                }
+                Ev::Clip(t) => brain.on_clip(t, now),
             }
         }
         // local IPC (poko watch / poko say)
@@ -410,7 +450,11 @@ fn main() {
         for fx in fxs {
             match fx {
                 Fx::Sound(sn) => sounds.play(sn, art::is_dog()),
+                Fx::Volume(v) => sounds.set_volume(v),
                 Fx::Panel => {
+                    if let Some(t) = brain.panel_tab.take() {
+                        panel_st.tab = t;
+                    }
                     let ps = win.panel_scale();
                     if panel_ui.is_none() {
                         panel_ui = Some(ui::Ui::new(brain::PW, brain::PH, ps));
@@ -463,17 +507,96 @@ fn main() {
                     shown = brain.win;
                     win.move_to(shown.0, shown.1);
                     s_live = n;
+                    laser_cv = art::Canvas::new(9, 9, n.max(3) as usize);
+                    ball_cv = art::Canvas::new(12, 12, n.max(3) as usize);
+                    laser_t = u64::MAX;
+                    ball_key = (i32::MIN, false);
                 }
                 Fx::Copy(t) => {
+                    #[cfg(target_os = "linux")]
+                    win.set_clipboard(&t);
+                    #[cfg(not(target_os = "linux"))]
                     utils::clipboard_set(&t);
                 }
             }
         }
+        // flight, ball and laser run on real time, every frame
+        if brain.lively() {
+            brain.pointer = win.pointer();
+        }
+        brain.physics(now);
+        for fx in brain.fx.drain(..).collect::<Vec<_>>() {
+            if let Fx::Move(x, y) = fx {
+                target = (x, y);
+            } else {
+                brain.fx.push(fx);
+            }
+        }
+        match brain.laser {
+            Some((lx, ly)) => {
+                let t = (ticks / 2) % 4;
+                if t != laser_t {
+                    laser_t = t;
+                    brain::draw_laser(&mut laser_cv, ticks / 2);
+                }
+                win.sprite(0, Some((lx as i32, ly as i32)), &laser_cv, false);
+            }
+            None => {
+                win.sprite(0, None, &laser_cv, false);
+                laser_t = u64::MAX;
+            }
+        }
+        match brain.ball {
+            Some(b) => {
+                let key = ((b.spin * 4.0) as i32, art::is_dog());
+                if key != ball_key {
+                    ball_key = key;
+                    brain::draw_ball(&mut ball_cv, b.spin, art::is_dog());
+                }
+                win.sprite(1, Some((b.x as i32, b.y as i32)), &ball_cv, true);
+            }
+            None => win.sprite(1, None, &ball_cv, true),
+        }
+        if brain.bar_open() {
+            if bar_ui.is_none() {
+                let bs = win.bar_scale();
+                let u = ui::Ui::new(brain::BAR_W, brain::BAR_H, bs);
+                win.open_bar(u.w, u.h, bs);
+                bar_ui = Some(u);
+                bar_dirty = true;
+            }
+            if bar_dirty || last_bar_draw.elapsed() >= Duration::from_millis(250) {
+                bar_dirty = false;
+                last_bar_draw = Instant::now();
+                if let Some(u) = bar_ui.as_mut() {
+                    brain.bar_render(u, now);
+                    win.present_bar(u);
+                }
+            }
+        } else if bar_ui.is_some() {
+            bar_ui = None;
+            win.close_bar();
+        }
+        if win.bar_failed() {
+            // no keyboard for our own bar: ask with a native dialog instead
+            brain.bar_close();
+            bar_ui = None;
+            win.close_bar();
+            utils::spawn(utils::Job::Tell, tz, tx.clone());
+        }
+        // the world: window tops are platforms (refreshed often while she's up on one)
+        let plat_every = if brain.on_window() { 400 } else { 2000 };
+        if brain.st.roam && last_plats.elapsed() >= Duration::from_millis(plat_every) {
+            last_plats = Instant::now();
+            let p = win.platforms();
+            brain.set_platforms(p);
+        }
+
         // glide the window toward where Poko wants to be (60 fps bursts)
         let moving = shown != target;
         if moving {
             let (dx, dy) = (target.0 - shown.0, target.1 - shown.1);
-            let far = dx.abs().max(dy.abs()) > 400 || brain.dragging();
+            let far = dx.abs().max(dy.abs()) > 400 || brain.dragging() || brain.airborne();
             if far {
                 shown = target;
             } else {
@@ -503,7 +626,11 @@ fn main() {
         }
         if last_win.elapsed() >= Duration::from_secs(5) {
             last_win = Instant::now();
-            brain.active_win = win.active_window().map(|w| (w.0, w.1, w.2, w.3));
+            let aw = win.active_window();
+            if let Some(w) = &aw {
+                brain.on_title(&w.4, now);
+            }
+            brain.active_win = aw.map(|w| (w.0, w.1, w.2, w.3));
         }
         if telemetry_on && last_tele.elapsed() >= Duration::from_secs(10) {
             last_tele = Instant::now();
@@ -530,9 +657,9 @@ fn main() {
         let wake = if brain.render_rate() > 8 { next_tick.min(next_render) } else { next_tick };
         let until = wake.saturating_duration_since(Instant::now());
         // input still arrives promptly: X queues events, and we wake for every tick.
-        let cap = if moving || brain.dragging() {
+        let cap = if moving || brain.dragging() || brain.lively() {
             Duration::from_millis(16)
-        } else if brain.menu_open() || panel_ui.is_some() {
+        } else if brain.menu_open() || panel_ui.is_some() || bar_ui.is_some() {
             Duration::from_millis(33)
         } else {
             Duration::from_millis(125)

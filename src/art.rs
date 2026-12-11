@@ -494,19 +494,35 @@ fn rounded(cv: &mut Canvas, x0: i32, y0: i32, w: i32, h: i32, r: i32, fill: u8, 
 }
 
 /// Speech bubble whose tail points at logical (cx, bottom).
-pub fn draw_bubble(cv: &mut Canvas, text: &str, cx: i32, bottom: i32) {
+#[allow(dead_code)]
+pub fn draw_bubble(cv: &mut Canvas, text: &str, cx: i32, bottom: i32) -> (i32, i32, i32, i32) {
+    let w = cv.w as i32;
+    draw_bubble_ex(cv, text, cx, bottom, None, (1, w - 1))
+}
+
+/// Speech bubble, optionally with an accent button row; kept inside the
+/// visible span `xr` (real pixels). Returns the bubble rect in real pixels.
+pub fn draw_bubble_ex(cv: &mut Canvas, text: &str, cx: i32, bottom: i32, button: Option<&str>, xr: (i32, i32)) -> (i32, i32, i32, i32) {
     let d = cv.d as f32;
     let size = (4.6 * d).max(11.0);
     let lines: Vec<String> = sentence_case(text).lines().map(|l| l.to_string()).collect();
     let (_, lh) = text::metrics(size, Weight::Semibold);
     let lh = lh * 0.98;
-    let tw = lines.iter().map(|l| text::width(l, size, Weight::Semibold)).fold(0.0, f32::max);
+    let mut tw = lines.iter().map(|l| text::width(l, size, Weight::Semibold)).fold(0.0, f32::max);
+    let bsize = size * 0.92;
+    let (btw, bh_row) = match button {
+        Some(b) => (text::width(b, bsize, Weight::Semibold), lh * 1.45),
+        None => (0.0, 0.0),
+    };
+    tw = tw.max(btw + 4.0 * d);
     let (padx, pady) = (3.6 * d, 2.2 * d);
     let bw = (tw + padx * 2.0).ceil() as i32;
-    let bh = (lh * lines.len() as f32 + pady * 2.0).ceil() as i32;
+    let bh = (lh * lines.len() as f32 + pady * 2.0 + bh_row).ceil() as i32;
     let tail = (2.4 * d) as i32;
     let cxp = (cx as f32 * d) as i32;
-    let x0 = (cxp - bw / 2 - (4.0 * d) as i32).clamp(1, cv.w as i32 - bw - 1);
+    let lo = xr.0.max(1);
+    let hi = (xr.1.min(cv.w as i32 - 1) - bw).max(lo);
+    let x0 = (cxp - bw / 2 - (4.0 * d) as i32).clamp(lo, hi);
     let y0 = (bottom as f32 * d) as i32 - tail - bh;
     let t = (d * 0.6).round().max(1.0) as i32;
     rounded(cv, x0, y0, bw, bh, (3.2 * d) as i32, b'b', b'o', t);
@@ -525,6 +541,16 @@ pub fn draw_bubble(cv: &mut Canvas, text: &str, cx: i32, bottom: i32) {
         let y = y0 as f32 + pady + i as f32 * lh;
         text_px(cv, l, x, y, size, Weight::Semibold, Ink::OnPaper);
     }
+    if let Some(b) = button {
+        let by = (y0 as f32 + pady + lines.len() as f32 * lh + lh * 0.2) as i32;
+        let pw = (btw + 5.0 * d) as i32;
+        let px = x0 + (bw - pw) / 2;
+        let ph = (lh * 1.1) as i32;
+        rounded(cv, px, by, pw, ph, ph / 2, b'A', b'A', 1);
+        let (_, blh) = text::metrics(bsize, Weight::Semibold);
+        text_px(cv, b, px as f32 + (pw as f32 - btw) / 2.0, by as f32 + (ph as f32 - blh) / 2.0, bsize, Weight::Semibold, Ink::OnAccent);
+    }
+    (x0, y0, bw, bh)
 }
 
 // ---------------------------------------------------------------- vector ink helpers (real pixels)

@@ -8,6 +8,7 @@ use crate::sound::Snd;
 use crate::store::{Config, State};
 use crate::telemetry::Snapshot;
 use crate::utils::{Job, JobResult};
+use std::cell::Cell;
 use std::collections::VecDeque;
 
 pub const FPS: u32 = 8;
@@ -15,6 +16,14 @@ pub const FPS: u32 = 8;
 #[path = "panel.rs"]
 mod panel;
 pub use panel::{PanelState, PH, PW};
+#[path = "world.rs"]
+mod world;
+pub use world::{draw_ball, draw_laser, top_edges, Plat};
+use world::{Air, Belt, Nav, Why};
+#[path = "talk.rs"]
+mod talk;
+pub use talk::{Key, BAR_H, BAR_W};
+use talk::{Bar, BubbleAct};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Mode {
@@ -84,6 +93,7 @@ pub enum Fx {
     Copy(String),
     Scale(i32),
     Panel,
+    Volume(u32),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -171,12 +181,29 @@ enum Act {
     SetEvery(u8),
     SetLen(u8),
     SetStyle(bool),
+    Ball,
+    NextOutfit,
+    TalkBar,
+    SetActivity(u8),
+    ToggleRoam,
+    ToggleHelper,
+    ClipCopy(usize),
+    ClearClips,
+    NoteDel(usize),
+    RemindDel(usize),
+    ComeHere,
+    Follow,
+    Stay,
+    Explore,
+    RememberClip,
+    Volume(u32),
 }
 
 /// Longer activities: games, routines and little adventures.
 enum Fun {
     None,
-    Laser { until: f64 },
+    Laser { until: f64, caught: u32, last_move: f64 },
+    Ball { until: f64, hits: u32, alone: bool },
     Feather { until: f64 },
     Fish { until: f64, fish: Vec<(f32, f32, f32)>, score: u32, next: u64 },
     Hide { until: f64, stage: u8 },
@@ -459,6 +486,38 @@ pub struct Brain {
     menu_t: u64,
     bread_until: f64,
     last_ptr: (i32, i32, u64),
+    // the world (platforms, flight, navigation)
+    plats: Vec<Plat>,
+    plat: u32,
+    air: Option<Air>,
+    pending_jump: Option<(u64, i32, i32)>,
+    nav: Option<Nav>,
+    follow: bool,
+    stay_until: f64,
+    phys_t: f64,
+    pub laser: Option<(f32, f32)>,
+    pub ball: Option<world::Ball>,
+    belt: Option<Belt>,
+    hover_since: Option<f64>,
+    toy_trail: VecDeque<(f64, i32, i32)>,
+    drag_trail: VecDeque<(f64, i32, i32)>,
+    last_catch: u64,
+    next_pounce: u64,
+    // talking, clipboard, memory
+    bar: Option<Bar>,
+    cmd_hist: Vec<String>,
+    bubble_act: Option<(BubbleAct, u64)>,
+    bubble_rect: Cell<(i32, i32, i32, i32)>,
+    pub clip_hist: VecDeque<String>,
+    copies: u32,
+    last_clip_react: f64,
+    last_set_clip: String,
+    title: String,
+    feed_since: f64,
+    last_title_react: f64,
+    pub panel_tab: Option<usize>,
+    last_mode_snd: f64,
+    head_y: Cell<i32>,
 }
 
 impl Brain {
@@ -503,7 +562,7 @@ impl Brain {
             wa: work_area,
             walk_to: None,
             walk_speed: 1,
-            next_idle: (FPS * 6) as u64,
+            next_idle: (FPS * 4) as u64,
             blink_at: (FPS * 3) as u64,
             twitch_at: 0,
             pointer: None,
@@ -569,6 +628,36 @@ impl Brain {
             menu_t: 0,
             bread_until: 0.0,
             last_ptr: (0, 0, 0),
+            plats: Vec::new(),
+            plat: 0,
+            air: None,
+            pending_jump: None,
+            nav: None,
+            follow: false,
+            stay_until: 0.0,
+            phys_t: now,
+            laser: None,
+            ball: None,
+            belt: None,
+            hover_since: None,
+            toy_trail: VecDeque::new(),
+            drag_trail: VecDeque::new(),
+            last_catch: 0,
+            next_pounce: 0,
+            bar: None,
+            cmd_hist: Vec::new(),
+            bubble_act: None,
+            bubble_rect: Cell::new((0, 0, 0, 0)),
+            clip_hist: VecDeque::new(),
+            copies: 0,
+            last_clip_react: 0.0,
+            last_set_clip: String::new(),
+            title: String::new(),
+            feed_since: 0.0,
+            last_title_react: 0.0,
+            panel_tab: None,
+            last_mode_snd: 0.0,
+            head_y: Cell::new(GROUND - 44),
         };
         art::set_dog(b.st.species == "dog");
         art::set_style(if b.st.style.is_empty() { &b.cfg.style } else { &b.st.style });
@@ -591,9 +680,9 @@ impl Brain {
         b.win = b.st.home.unwrap_or(b.corner);
         b.schedule_next(now);
         if b.st.first_run {
-            b.say("HI! I'M POKO ♥\nRIGHT-CLICK ME", 6.0);
-            b.queue.push_back(("CLICK = PET\nDRAG = CARRY".into(), 4.0));
-            b.queue.push_back(("SCROLL ON ME =\nCHIN SCRATCHES".into(), 4.0));
+            b.say("HI! I'M POKO ♥\nHOVER OVER ME!", 6.0);
+            b.queue.push_back(("CLICK = PET\nDRAG = CARRY\nTHROW ME! :3".into(), 4.5));
+            b.queue.push_back(("CTRL+ALT+SPACE\n= TALK TO ME".into(), 4.5));
         } else {
             b.say_one(&["MEOW! HI\nAGAIN ♥", "MRRP! MISSED\nYOU HUMAN", "YOU'RE BACK! ♥"], 4.0);
         }
@@ -636,12 +725,39 @@ impl Brain {
     }
 
     fn set_mode(&mut self, m: Mode, secs: f32) {
+        if m != self.mode {
+            self.mode_sound(m);
+        }
         self.mode = m;
         self.mt = 0;
         self.mlen = if secs <= 0.0 { 0 } else { self.secs(secs).max(1) };
         if m != Mode::Play {
             self.yarn = false;
         }
+    }
+
+    /// Little noises that go with what she's doing (not too often).
+    fn mode_sound(&mut self, m: Mode) {
+        let snd = match m {
+            Mode::Yawn => Snd::Yawn,
+            Mode::Eat => Snd::Crunch,
+            Mode::Drink => Snd::Lap,
+            Mode::Sad => Snd::Sad,
+            Mode::Grumpy | Mode::Protest => Snd::Grumble,
+            Mode::Hop | Mode::Backflip => Snd::Boing,
+            Mode::Spin => Snd::Whoosh,
+            Mode::Startle => Snd::Mew,
+            Mode::Wave | Mode::Peekaboo => Snd::Chirp,
+            Mode::SlowBlink | Mode::Boop => Snd::Kiss,
+            Mode::Stretch => Snd::Yawn,
+            _ => return,
+        };
+        let always = matches!(m, Mode::Eat | Mode::Drink);
+        if !always && (self.now - self.last_mode_snd < 4.0 || !self.rng.chance(0.6)) {
+            return;
+        }
+        self.last_mode_snd = self.now;
+        self.sound(snd);
     }
 
     fn say(&mut self, text: &str, secs: f32) {
@@ -659,7 +775,7 @@ impl Brain {
 
     /// How often to draw in-between frames: busy = 16 fps, calm = 8 fps, asleep = 4 fps.
     pub fn render_rate(&self) -> u32 {
-        if self.drag.is_some() || self.busy() || !matches!(self.mode, Mode::Idle | Mode::Sleep | Mode::Look | Mode::Purr) {
+        if self.drag.is_some() || self.busy() || self.nav.is_some() || self.air.is_some() || self.pending_jump.is_some() || self.belt.is_some() || !matches!(self.mode, Mode::Idle | Mode::Sleep | Mode::Look | Mode::Purr) {
             16
         } else if self.mode == Mode::Sleep && self.parts.is_empty() {
             4
@@ -760,7 +876,7 @@ impl Brain {
             }
             self.bubble = None;
             self.confetti(18);
-            self.sound(Snd::Chirp);
+            self.sound(Snd::Tada);
         }
     }
 
@@ -802,7 +918,8 @@ impl Brain {
     fn step_toward(&mut self, target: i32, speed: i32) -> bool {
         let target = target.clamp(self.min_x(), self.corner.0.max(self.home().0));
         let d = target - self.win.0;
-        let step = speed * self.scale;
+        // pace scales with her size and with the screen (big screens = longer walks)
+        let step = speed * self.scale.max(self.wa.2 / 640);
         if d.abs() <= step {
             self.win.0 = target;
             self.fx.push(Fx::Move(self.win.0, self.win.1));
@@ -815,17 +932,20 @@ impl Brain {
     }
 
     fn walk_home(&mut self) {
-        self.walk_to = Some(self.home().0);
+        let x = self.home().0 + CAT_CX * self.scale;
         let far = (self.home().0 - self.win.0).abs() > 100 * self.scale;
-        self.walk_speed = if far { 4 } else { 1 };
-        if self.win.1 != self.home().1 {
-            self.win.1 = self.home().1;
-            self.fx.push(Fx::Move(self.win.0, self.win.1));
-        }
-        self.set_mode(Mode::Walk, 0.0);
+        let fl = self.floor();
+        self.nav = Some(Nav { x, plat: fl, speed: if far { 4 } else { 2 }, why: Why::Command });
     }
 
     fn end_fun(&mut self) {
+        if matches!(self.fun, Fun::Ball { .. }) {
+            self.ball = None;
+        }
+        if matches!(self.fun, Fun::Laser { .. } | Fun::Ball { .. } | Fun::Zoomies { .. }) {
+            self.nav = None;
+            self.walk_to = None;
+        }
         self.fun = Fun::None;
         self.brushing = false;
         self.next_idle = self.t + (FPS * 8) as u64;
@@ -893,11 +1013,9 @@ impl Brain {
             1 => {
                 // hop onto the focused window's title bar and paw at it (X11), else patrol
                 if let Some((ax, ay, aw, _)) = self.active_win {
-                    if self.rng.chance(0.5) && ay > self.wa.1 + 80 && aw < self.wa.2 - 40 && aw > 200 {
-                        let s = self.scale;
-                        let x = (ax + aw / 2 - CAT_CX * s).clamp(self.min_x(), self.corner.0);
-                        self.win = (x, ay - (GROUND + 1) * s);
-                        self.fx.push(Fx::Move(self.win.0, self.win.1));
+                    let p = self.plat_below(ax + aw / 2, ay);
+                    if self.rng.chance(0.5) && p.id != 0 && (p.y - ay).abs() < 8 * self.scale {
+                        self.nav = Some(Nav { x: ax + aw / 2, plat: p, speed: 5, why: Why::Command });
                         self.say_one(&["*BATS AT YOUR\nWINDOW*", "WHAT'S THIS?\n*PAW PAW*"], 4.0);
                         self.set_mode(Mode::Scratch, 5.0);
                         self.sound(Snd::Mew);
@@ -979,9 +1097,6 @@ THANK YOU ♥".into(), 3.0));
         self.set_mode(Mode::Happy, 2.5);
         self.sound(Snd::Chirp);
         self.gain(8.0);
-        if self.win.0 != self.home().0 {
-            self.walk_home();
-        }
     }
 
     fn end_break(&mut self, now: f64, early: bool) {
@@ -1174,6 +1289,18 @@ THANK YOU ♥".into(), 3.0));
         }
         self.hardware_fx(now);
 
+        self.step_world(now);
+        self.step_belt(now);
+        if self.t % 8 == 0 {
+            self.step_reminders(now);
+            self.step_browsing(now);
+            self.step_bar(now);
+        }
+        if let Some((_, until)) = &self.bubble_act {
+            if self.t >= *until {
+                self.bubble_act = None;
+            }
+        }
         self.step_mode(now);
         self.step_fun(now);
         self.step_particles();
@@ -1307,6 +1434,7 @@ THANK YOU ♥".into(), 3.0));
         let cx = CAT_CX as f32;
         let top = self.head_top();
         match self.mode {
+            Mode::Walk if self.nav.is_some() || self.busy() => {}
             Mode::Walk => {
                 let target = self.walk_to.unwrap_or(self.win.0);
                 let sp = self.walk_speed;
@@ -1469,7 +1597,6 @@ THANK YOU ♥".into(), 3.0));
                 self.stance = Body::Loaf;
                 self.set_mode(Mode::Idle, 0.0);
             }
-            Mode::Scratch | Mode::Peek if self.win.1 != self.home().1 => self.walk_home(),
             Mode::Doze => {
                 self.say("!! I'M AWAKE", 1.5);
                 self.set_mode(Mode::Startle, 1.0);
@@ -1485,12 +1612,23 @@ THANK YOU ♥".into(), 3.0));
             _ => self.set_mode(Mode::Idle, 0.0),
         }
         if self.mode == Mode::Idle {
-            self.next_idle = self.t + self.rng.range(6.0, 16.0) as u64 * FPS as u64;
+            self.next_idle = self.t + self.idle_gap();
         }
     }
 
+    /// How long she idles between activities, by activity level.
+    fn idle_gap(&mut self) -> u64 {
+        let (a, b) = match self.st.activity {
+            0 => (18.0, 40.0),
+            1 => (8.0, 20.0),
+            2 => (4.0, 11.0),
+            _ => (1.5, 5.0),
+        };
+        (self.rng.range(a, b) * FPS as f32) as u64
+    }
+
     fn idle_action(&mut self, now: f64) {
-        self.next_idle = self.t + self.rng.range(8.0, 22.0) as u64 * FPS as u64;
+        self.next_idle = self.t + self.idle_gap();
         if self.quiet() || self.away {
             self.set_mode(Mode::Sleep, 0.0);
             return;
@@ -1507,10 +1645,6 @@ THANK YOU ♥".into(), 3.0));
             return;
         }
         let home = self.home();
-        if self.attn_since.is_none() && (self.win.0 - home.0).abs() > 2 * self.scale && self.rng.chance(0.6) {
-            self.walk_home();
-            return;
-        }
         if self.st.hunger < 30.0 && self.rng.chance(0.5) {
             self.say_one(&["FEED ME\nPLS :3", "SO HUNGRY..\nFISH?", "MY BOWL IS\nEMPTY :("], 4.0);
             self.set_mode(Mode::Meow, 2.0);
@@ -1524,13 +1658,23 @@ THANK YOU ♥".into(), 3.0));
         }
         let sleepy = self.st.energy < 35.0;
         let night = self.local(now).3 < 5;
+        // activity level: how much she roams and plays vs. lounges
+        let act = [0.25f32, 1.0, 1.9, 3.2][self.st.activity.min(3) as usize];
+        let lazy = [2.2f32, 1.0, 0.55, 0.25][self.st.activity.min(3) as usize];
+        let free = self.st.roam && now >= self.stay_until && !self.follow;
+        let energy_ok = if self.st.energy > 25.0 { 1.0 } else { 0.2 };
+        let roam_w = if free { 4.5 * act * energy_ok } else { 0.0 };
         let choices: &[(f32, u8)] = &[
+            (roam_w, 38),                               // explore the screen
+            (if free { 1.5 * act } else { 0.0 }, 40),   // trot along this surface
+            (1.2 * act * energy_ok, 39),                // plays ball by herself
+            (0.6 * act * energy_ok, 41),                // pounces on a speck / bug
             (3.0, 0),                                  // groom
             (if sleepy { 3.0 } else { 1.2 }, 1),       // yawn
             (1.0, 2),                                  // meow
             (1.5, 3),                                  // wander
             (2.0, 4),                                  // look around
-            (if sleepy { 5.0 } else { 0.7 }, 5),       // nap
+            (if sleepy { 5.0 } else { 0.7 * lazy }, 5), // nap
             (if self.st.energy > 40.0 { 0.6 } else { 0.0 }, 6), // yarn alone
             (1.3, 7),                                  // big stretch
             (2.5, 8),                                  // change pose
@@ -1539,10 +1683,10 @@ THANK YOU ♥".into(), 3.0));
             (0.4, 11),                                 // sneeze
             (0.3, 12),                                 // hiccups
             (0.4, 13),                                 // chase tail
-            (0.5, 14),                                 // butterfly
+            (0.5 * act, 14),                           // butterfly
             (0.4, 15),                                 // knock cup
             (0.25, 16),                                // gift
-            (if night { 1.0 } else { 0.15 }, 17),      // zoomies
+            (if night { 1.0 } else { 0.2 * act * act * energy_ok }, 17), // zoomies
             (1.2, 18),                                 // thought
             (0.5, 19),                                 // fact
             (0.4, 20),                                 // joke
@@ -1556,7 +1700,7 @@ THANK YOU ♥".into(), 3.0));
             (1.6, 28),                                 // curious head tilt
             (0.9, 29),                                 // happy hop
             (0.6, 30),                                 // head shake
-            (if sleepy { 2.0 } else { 0.5 }, 31),      // dozes off
+            (if sleepy { 2.0 } else { 0.5 * lazy }, 31), // dozes off
             (if self.music { 3.0 } else { 0.25 }, 32), // dances
             (0.7, 33),                                 // sniffs around
             (0.5, 34),                                 // peek-a-boo
@@ -1585,11 +1729,36 @@ THANK YOU ♥".into(), 3.0));
                     self.sound(Snd::Mew);
                 }
             }
-            3 => {
-                let off = self.rng.range(10.0, 50.0) as i32 * self.scale;
-                self.walk_to = Some(home.0 - off);
-                self.walk_speed = 1;
-                self.set_mode(Mode::Walk, 0.0);
+            3 | 40 => {
+                let _ = home;
+                let s = self.scale;
+                let cur = self.cur_plat();
+                let (lo, hi) = self.x_range();
+                let (fx, _) = self.feet();
+                let off = self.rng.range(25.0, 90.0) as i32 * s * if self.rng.chance(0.5) { -1 } else { 1 };
+                let x = (fx + off).clamp((cur.x0 + 14 * s).max(lo), (cur.x1 - 14 * s).min(hi));
+                if self.st.roam && now >= self.stay_until {
+                    self.nav = Some(Nav { x, plat: cur, speed: 1 + self.st.activity.min(2) as i32, why: Why::Explore });
+                } else {
+                    self.set_mode(Mode::Look, 3.0);
+                }
+            }
+            38 => self.explore(),
+            39 => {
+                if self.ball.is_none() {
+                    self.ball_spawn(true);
+                    self.set_mode(Mode::Idle, 0.0);
+                }
+            }
+            41 => {
+                self.say_one(&["!!", "A BUG?!", "*WIGGLES*"], 1.5);
+                let (fx, _) = self.feet();
+                let cur = self.cur_plat();
+                let s = self.scale;
+                let dx = self.rng.range(18.0, 40.0) as i32 * s * if self.rng.chance(0.5) { -1 } else { 1 };
+                let (lo, hi) = self.x_range();
+                let x = (fx + dx).clamp((cur.x0 + 12 * s).max(lo), (cur.x1 - 12 * s).min(hi));
+                self.leap(x, cur.y);
             }
             4 => self.set_mode(Mode::Look, 3.0),
             5 => {
@@ -1646,6 +1815,7 @@ THANK YOU ♥".into(), 3.0));
             }
             17 => {
                 self.say("ZOOMIES!!!", 2.0);
+                self.sound(Snd::Zoom);
                 self.fun = Fun::Zoomies { until: now + 6.0, dir: -1 };
                 self.set_mode(Mode::Idle, 0.0);
             }
@@ -1732,17 +1902,56 @@ THANK YOU ♥".into(), 3.0));
         let mut keep = true;
         match &mut fun {
             Fun::None => keep = false,
-            Fun::Laser { until } => {
-                if now >= *until {
+            Fun::Laser { until, caught, last_move } => {
+                let moved = self.pointer.map(|p| (p.0 - self.last_ptr.0).abs() + (p.1 - self.last_ptr.1).abs() > 3).unwrap_or(false);
+                if let Some(p) = self.pointer {
+                    if moved {
+                        *last_move = now;
+                        *until = until.max(now + 20.0);
+                    }
+                    self.last_ptr = (p.0, p.1, self.t);
+                }
+                if now >= *until || now - *last_move > 14.0 {
                     keep = false;
+                    let n = *caught;
                     self.st.weight = (self.st.weight - 0.05).max(0.0);
                     self.st.joy = (self.st.joy + 15.0).min(100.0);
-                    self.gain(6.0);
-                    self.say("*PANTS* THE DOT\nESCAPED AGAIN", 4.0);
+                    self.st.energy = (self.st.energy - 6.0).max(0.0);
+                    self.gain(6.0 + n as f32 * 0.5);
+                    let line = if n > 0 { format!("*PANTS* CAUGHT\nIT {n} TIMES! ★") } else { "*PANTS* THE DOT\nESCAPED AGAIN".to_string() };
+                    self.say(&line, 4.0);
+                    self.nav = None;
+                    self.walk_to = None;
                     self.set_mode(Mode::Happy, 2.0);
-                } else if let Some((px, _)) = self.pointer {
-                    let target = px - CAT_CX * s;
-                    self.step_toward(target, 4);
+                } else if let Some((lx, ly)) = self.pointer {
+                    self.chase(lx as f32, ly as f32, 10);
+                }
+            }
+            Fun::Ball { until, alone, .. } => {
+                let held = self.ball.map(|b| b.held).unwrap_or(false);
+                if self.ball.is_none() || (now >= *until && !held) {
+                    keep = false;
+                    let alone = *alone;
+                    self.ball = None;
+                    self.nav = None;
+                    self.walk_to = None;
+                    self.st.joy = (self.st.joy + 10.0).min(100.0);
+                    self.st.energy = (self.st.energy - 5.0).max(0.0);
+                    self.gain(4.0);
+                    self.say(if alone { "*PUTS BALL\nAWAY* ♥" } else { "BEST GAME\nEVER ♥ *PANTS*" }, 3.0);
+                    self.set_mode(Mode::Happy, 2.0);
+                } else if let Some(b) = self.ball {
+                    if held {
+                        // watch it, wiggle, wait for the throw
+                        self.nav = None;
+                        if self.mode == Mode::Walk {
+                            self.mode = Mode::Idle;
+                        }
+                    } else if !self.try_bat() || self.air.is_some() {
+                        let resting = b.vx.abs() + b.vy.abs() < 30.0;
+                        let _ = resting;
+                        self.chase(b.x, b.y, 6);
+                    }
                 }
             }
             Fun::Feather { until } => {
@@ -1802,7 +2011,9 @@ THANK YOU ♥".into(), 3.0));
                     let lo = self.min_x() + 40 * s;
                     let hi = self.corner.0 - 60 * s;
                     let x = if hi > lo { self.rng.range(lo as f32, hi as f32) as i32 } else { self.corner.0 };
-                    self.win = (x, self.home().1);
+                    self.win = (x, self.corner.1);
+                    self.plat = 0;
+                    self.nav = None;
                     self.fx.push(Fx::Move(self.win.0, self.win.1));
                     self.bubble = None;
                 } else if now >= *until {
@@ -1974,10 +2185,17 @@ THANK YOU ♥".into(), 3.0));
                     self.set_mode(Mode::BellyUp, 5.0);
                     self.walk_to = None;
                 } else {
-                    let home = self.home().0;
-                    let target = if *dir < 0 { home - 150 * s } else { home };
-                    if self.step_toward(target, 5) {
+                    let cur = self.cur_plat();
+                    let (lo, hi) = self.x_range();
+                    let left = (cur.x0 + 16 * s).max(lo);
+                    let right = (cur.x1 - 16 * s).min(hi);
+                    let target = if *dir < 0 { left } else { right } - CAT_CX * s;
+                    self.walk_to = Some(target);
+                    if self.step_toward(target, 9) {
                         *dir = -*dir;
+                        if self.rng.chance(0.4) {
+                            self.sound(Snd::Zoom);
+                        }
                     }
                     if self.t % 3 == 0 {
                         let x = cx + self.rng.range(-10.0, 10.0);
@@ -2121,12 +2339,14 @@ THANK YOU ♥".into(), 3.0));
                 }
             }
         }
+        let was_none = matches!(fun, Fun::None);
         if keep && matches!(self.fun, Fun::None) {
             self.fun = fun;
         } else if !keep && !matches!(self.fun, Fun::None) {
             // a fun replaced itself with a new one (rift -> slash -> kidnap)
-        } else if !keep && matches!(self.fun, Fun::None) {
-            self.next_idle = self.t + (FPS * 8) as u64;
+        } else if !keep && matches!(self.fun, Fun::None) && !was_none {
+            // a game just ended: rest a little before the next idea
+            self.next_idle = self.t + self.idle_gap() / 2 + FPS as u64 * 2;
         }
     }
 
@@ -2311,10 +2531,49 @@ THANK YOU ♥".into(), 3.0));
                     "talk" => Act::Talk,
                     "quiet" => Act::Quiet,
                     "quit" => Act::Quit,
+                    "ball" => Act::Ball,
+                    "outfit" => Act::NextOutfit,
+                    "come" | "here" => Act::ComeHere,
+                    "follow" => Act::Follow,
+                    "stay" => Act::Stay,
+                    "explore" | "roam" => Act::Explore,
+                    "remember" => Act::RememberClip,
+                    "tell" | "bar" => Act::TalkBar,
+                    "chill" => Act::SetActivity(0),
+                    "normal" => Act::SetActivity(1),
+                    "playful" => Act::SetActivity(2),
+                    "hyper" => Act::SetActivity(3),
                     _ => return,
                 };
                 self.menu = None;
                 self.act(a, now);
+            }
+            ("debug", _) => {
+                eprintln!(
+                    "poko: mode={:?} mt={} mlen={} next_idle_in={} busy={} nav={:?} plat={} plats={} air={} away={} quiet={} attn={} break={} focus={} activity={} roam={} stay={:.0}s energy={:.0}",
+                    self.mode,
+                    self.mt,
+                    self.mlen,
+                    self.next_idle as i64 - self.t as i64,
+                    self.busy(),
+                    self.nav.map(|n| (n.x, n.plat.id, n.why)),
+                    self.plat,
+                    self.plats.len(),
+                    self.air.is_some(),
+                    self.away,
+                    self.quiet(),
+                    self.attn_since.is_some(),
+                    self.break_until.is_some(),
+                    self.focus_until.is_some(),
+                    self.st.activity,
+                    self.st.roam,
+                    (self.stay_until - now).max(0.0),
+                    self.st.energy
+                );
+            }
+            ("tell", _) => {
+                let txt = format!("{b} {rest}");
+                self.command(txt.trim(), now);
             }
             ("say", _) => {
                 let txt = format!("{b} {rest}");
@@ -2349,6 +2608,8 @@ THANK YOU ♥".into(), 3.0));
                 self.emit(PK::Ring, CAT_CX as f32, (GROUND - 56) as f32);
             }
             JobResult::Prompt { text: None, .. } => {}
+            JobResult::Tell(Some(t)) => self.command(&t, now),
+            JobResult::Tell(None) => {}
             JobResult::Ocr(Ok(t)) => {
                 self.say(&format!("COPIED {} CHARS\n{}", t.chars().count(), wrap(&t, 22, 2)), 6.0);
                 self.set_mode(Mode::Chew, 2.0);
@@ -2425,7 +2686,7 @@ THANK YOU ♥".into(), 3.0));
     // ------------------------------------------------------------ input
 
     pub fn dragging(&self) -> bool {
-        self.drag.is_some() || matches!(self.fun, Fun::Laser { .. } | Fun::Feather { .. } | Fun::Fish { .. } | Fun::Zoomies { .. })
+        self.drag.is_some()
     }
 
     pub fn on_down(&mut self, btn: u8, lx: i32, ly: i32, rx: i32, ry: i32, on_cat: bool, now: f64) {
@@ -2438,7 +2699,20 @@ THANK YOU ♥".into(), 3.0));
             }
             return;
         }
-        // mini-game clicks first
+        // her toy belt and bubble buttons come first
+        if btn == 1 {
+            if let Some(i) = self.belt_hit(lx as f32, ly as f32) {
+                self.belt_click(i, now);
+                return;
+            }
+            let (bx, by, bw, bh) = self.bubble_rect.get();
+            let d = self.scale.max(1);
+            if bw > 0 && self.bubble_button().is_some() && lx * d >= bx && lx * d <= bx + bw && ly * d >= by && ly * d <= by + bh {
+                self.bubble_click(now);
+                return;
+            }
+        }
+        // mini-game clicks next
         if btn == 1 {
             if let Fun::Gremlin { x, hp, .. } = &mut self.fun {
                 if (lx as f32 - (*x + 4.0)).abs() <= 7.0 && ly > GROUND - 14 {
@@ -2530,6 +2804,8 @@ THANK YOU ♥".into(), 3.0));
             }
             1 => {
                 self.drag = Some(Drag { srx: rx, sry: ry, wx: self.win.0, wy: self.win.1, moved: false });
+                self.drag_trail.clear();
+                self.drag_trail.push_back((now, rx, ry));
                 let sitting = matches!(self.mode, Mode::Idle | Mode::Purr | Mode::Meow) && self.stance == Body::Sit && !self.busy();
                 // belly (lower chest) vs tail hitboxes for the front sit
                 self.belly_press = if sitting && (lx - CAT_CX).abs() <= 6 && (GROUND - 20..=GROUND - 6).contains(&ly) { Some(now) } else { None };
@@ -2555,6 +2831,13 @@ THANK YOU ♥".into(), 3.0));
             }
             'm' => Act::PurrNoise,
             't' => Act::Tile,
+            ' ' => Act::TalkBar,
+            'h' => Act::ComeHere,
+            'r' => Act::RememberClip,
+            'v' => {
+                self.panel_tab = Some(panel::TAB_CLIP);
+                Act::Panel
+            }
             _ => return,
         };
         self.menu = None;
@@ -2675,10 +2958,18 @@ THANK YOU ♥".into(), 3.0));
             if d.moved {
                 self.win = (d.wx + dx, d.wy + dy);
                 self.fx.push(Fx::Move(self.win.0, self.win.1));
+                self.drag_trail.push_back((self.now, rx, ry));
+                while self.drag_trail.len() > 6 {
+                    self.drag_trail.pop_front();
+                }
             }
         }
         if start_dangle {
             self.walk_to = None;
+            self.nav = None;
+            self.air = None;
+            self.pending_jump = None;
+            self.belt = None;
             if self.busy() {
                 self.end_fun();
             }
@@ -2698,8 +2989,36 @@ THANK YOU ♥".into(), 3.0));
         self.tail_grab = None;
         let Some(d) = self.drag.take() else { return };
         if d.moved {
-            self.st.home = Some(self.win);
-            self.set_mode(Mode::Land, 0.8);
+            // let go: she lands on whatever is under her, or falls (and can be thrown!)
+            let (vx, vy) = world::throw_velocity(&self.drag_trail, now);
+            self.drag_trail.clear();
+            self.stay_until = now + 120.0;
+            let (fx, fy) = self.feet();
+            let s = self.scale;
+            let under = self.plats.iter().chain(std::iter::once(&self.floor())).find(|p| (fy - p.y).abs() <= 6 * s && fx >= p.x0 && fx <= p.x1).copied();
+            let fast = vx.abs() + vy.abs() > 500.0;
+            match under {
+                Some(p) if !fast => {
+                    self.plat = p.id;
+                    self.set_feet(fx, p.y);
+                    self.set_mode(Mode::Land, 0.8);
+                    if p.id == 0 {
+                        self.st.home = Some(self.win);
+                    }
+                }
+                _ => {
+                    self.fall(0.0);
+                    if let Some(a) = &mut self.air {
+                        let max = 1500.0 * s as f32 / 4.0;
+                        a.vx = vx.clamp(-max, max) * 0.8;
+                        a.vy = vy.clamp(-max, max) * 0.8;
+                    }
+                    if fast {
+                        self.say_one(&["WHEEEEE!!", "AAAAA ♥", "I CAN FLY!!"], 1.5);
+                        self.sound(Snd::Excited);
+                    }
+                }
+            }
             return;
         }
         if now - self.last_click < 0.35 {
@@ -2806,12 +3125,17 @@ THANK YOU ♥".into(), 3.0));
                     v.insert(0, (format!("POUNCE {} ({pid})", short(name, 10).to_uppercase()), Act::KillPid(*pid)));
                     v.insert(1, ("  IGNORE IT".into(), Act::IgnorePid(*pid)));
                 }
-                v.push(("GIVE TREAT".into(), Act::Treat));
-                v.push(("PLAY WITH ME >".into(), Act::Open(Page::Play)));
+                v.push(("TELL POKO...".into(), Act::TalkBar));
+                if self.follow {
+                    v.push(("STAY HERE".into(), Act::Stay));
+                } else {
+                    v.push(("FOLLOW ME".into(), Act::Follow));
+                }
+                v.push(("MORE GAMES >".into(), Act::Open(Page::Play)));
                 v.push(("WELLNESS >".into(), Act::Open(Page::Well)));
                 v.push(("TOOLS >".into(), Act::Open(Page::Magic)));
                 v.push((if self.is_dog() { "TRANSFORM: CAT" } else { "TRANSFORM: DOG" }.into(), Act::Transform));
-                v.push(("CONTROL PANEL".into(), Act::Panel));
+                v.push(("SETTINGS".into(), Act::Panel));
                 if self.quiet() {
                     v.push(("WAKE UP".into(), Act::Wake));
                 } else {
@@ -2916,6 +3240,21 @@ THANK YOU ♥".into(), 3.0));
     }
 
     fn act(&mut self, a: Act, now: f64) {
+        // the laser / ball buttons toggle their game
+        if a == Act::Laser {
+            if let Fun::Laser { until, .. } = &mut self.fun {
+                *until = now;
+                return;
+            }
+        }
+        if a == Act::Ball && self.ball.is_some() {
+            if let Fun::Ball { until, .. } = &mut self.fun {
+                *until = now;
+            } else {
+                self.ball = None;
+            }
+            return;
+        }
         let leave_fun = !matches!(
             a,
             Act::Open(_) | Act::Stats | Act::Today | Act::Talk | Act::Locked(_) | Act::Sound | Act::Coat | Act::Snow
@@ -2923,7 +3262,9 @@ THANK YOU ♥".into(), 3.0));
                 | Act::StashFile | Act::StashShots | Act::Scroll | Act::Tile | Act::Soul | Act::PurrNoise | Act::IgnorePid(_)
                 | Act::KillPid(_) | Act::ForceKill(_) | Act::Size | Act::Panel | Act::BreakEvery | Act::BreakLen
                 | Act::ToggleSabotage | Act::ToggleNotify | Act::SetCoat(_) | Act::SetSize(_) | Act::SetEvery(_)
-                | Act::SetLen(_) | Act::SetStyle(_)
+                | Act::SetLen(_) | Act::SetStyle(_) | Act::NextOutfit | Act::TalkBar | Act::SetActivity(_) | Act::ToggleRoam
+                | Act::ToggleHelper | Act::ClipCopy(_) | Act::ClearClips | Act::NoteDel(_) | Act::RemindDel(_)
+                | Act::RememberClip | Act::Volume(_) | Act::Treat | Act::Feed
         );
         if leave_fun && self.busy() {
             self.end_fun();
@@ -2999,8 +3340,91 @@ THANK YOU ♥".into(), 3.0));
             }
             Act::Laser => {
                 self.say("RED DOT!!\n(MOVE YOUR MOUSE)", 3.0);
-                self.fun = Fun::Laser { until: now + 25.0 };
+                self.fun = Fun::Laser { until: now + 30.0, caught: 0, last_move: now };
+                self.nav = None;
+                self.follow = false;
+                self.sound(Snd::Excited);
                 self.set_mode(Mode::Idle, 0.0);
+            }
+            Act::Ball => {
+                self.follow = false;
+                self.ball_spawn(false);
+                self.set_mode(Mode::Idle, 0.0);
+            }
+            Act::NextOutfit => {
+                let lvl = self.level();
+                let dec = self.local(now).1 == 12;
+                let unlocked: Vec<Wear> = std::iter::once(Wear::None).chain(Wear::ALL.iter().copied().filter(|w| w.level(dec) <= lvl)).collect();
+                let cur = Wear::from_key(&self.st.wear).unwrap_or(Wear::None);
+                let i = unlocked.iter().position(|w| *w == cur).map(|i| (i + 1) % unlocked.len()).unwrap_or(1 % unlocked.len());
+                let w = unlocked[i];
+                self.st.wear = w.key().into();
+                for _ in 0..6 {
+                    let x = CAT_CX as f32 + self.rng.range(-10.0, 10.0);
+                    self.emit(PK::Sparkle, x, self.head_top() + 4.0);
+                }
+                let left = Wear::ALL.len() + 1 - unlocked.len();
+                let line = if w == Wear::None {
+                    "AU NATUREL ★".to_string()
+                } else if left > 0 && i + 1 == unlocked.len() {
+                    format!("{}! ★\n({left} MORE TO UNLOCK)", w.name().to_uppercase())
+                } else {
+                    format!("{}! ★", w.name().to_uppercase())
+                };
+                self.say(&line, 2.5);
+                self.set_mode(Mode::Hop, 1.5);
+                self.sound(Snd::Pop);
+            }
+            Act::TalkBar => self.open_bar(now),
+            Act::SetActivity(l) => {
+                self.st.activity = l.min(3);
+                self.next_idle = self.t + self.idle_gap();
+                let line = ["CHILL MODE...\n*LOAFS*", "NORMAL POKO ★", "PLAYFUL! ★\nLET'S GO!", "HYPER MODE!!!\nZOOOOM"][l.min(3) as usize];
+                self.say(line, 2.5);
+                self.set_mode(if l >= 2 { Mode::Hop } else { Mode::SlowBlink }, 2.0);
+            }
+            Act::ToggleRoam => {
+                self.st.roam = !self.st.roam;
+                self.nav = None;
+                self.say(if self.st.roam { "THE SCREEN IS\nMY WORLD ★" } else { "I'LL STAY PUT ♥" }, 2.5);
+            }
+            Act::ToggleHelper => {
+                self.st.clip_helper = !self.st.clip_helper;
+                self.say(if self.st.clip_helper { "I'LL WATCH WHAT\nYOU COPY ★" } else { "NO MORE\nCLIPBOARD TIPS" }, 2.5);
+            }
+            Act::ClipCopy(i) => self.clip_restore(i),
+            Act::ClearClips => {
+                self.clip_hist.clear();
+                self.say("CLIPBOARD\nHISTORY CLEARED", 2.0);
+            }
+            Act::NoteDel(i) => {
+                if i < self.st.notes.len() {
+                    self.st.notes.remove(i);
+                    self.st.save_memory();
+                }
+            }
+            Act::RemindDel(i) => {
+                if i < self.st.reminders.len() {
+                    self.st.reminders.remove(i);
+                    self.st.save_memory();
+                }
+            }
+            Act::ComeHere => {
+                self.follow = false;
+                self.stay_until = 0.0;
+                self.come_to_pointer();
+            }
+            Act::Follow => self.command("follow me", now),
+            Act::Stay => self.command("stay", now),
+            Act::Explore => {
+                self.stay_until = 0.0;
+                self.explore();
+            }
+            Act::RememberClip => self.remember_clip(now),
+            Act::Volume(v) => {
+                self.cfg.volume = v.min(100);
+                self.fx.push(Fx::Volume(v));
+                self.sound(Snd::Mew);
             }
             Act::Feather => {
                 self.say("FEATHER!!\n(WAVE YOUR MOUSE\nOVER ME)", 4.0);
@@ -3023,7 +3447,7 @@ THANK YOU ♥".into(), 3.0));
                 self.say("A BOX!!! ♥\nIF I FITS I SITS", 3.5);
                 self.fun = Fun::Box { until: now + 120.0 };
                 self.set_mode(Mode::Idle, 0.0);
-                self.sound(Snd::Chirp);
+                self.sound(Snd::Rustle);
                 self.gain(3.0);
             }
             Act::Catnip => {
@@ -3047,6 +3471,7 @@ THANK YOU ♥".into(), 3.0));
             Act::Bath => {
                 self.fun = Fun::Bath { start: now };
                 self.set_mode(Mode::Idle, 0.0);
+                self.sound(Snd::Splash);
             }
             Act::HighFive => {
                 self.say("HIGH FIVE!\n(CLICK MY PAW)", 4.0);
@@ -3226,7 +3651,20 @@ THANK YOU ♥".into(), 3.0));
             Act::Alchemy => {
                 self.say("*CHEWS YOUR\nCLIPBOARD*", 1.5);
                 self.set_mode(Mode::Chew, 1.0);
-                self.fx.push(Fx::Job(Job::Alchemy));
+                // she already knows what you copied (no clipboard tool needed)
+                match self.clip_hist.front().cloned() {
+                    Some(c) => {
+                        let r = crate::utils::transmute(&c, self.tz_offset).map(|a| {
+                            if a.write_back {
+                                self.last_set_clip = a.output.clone();
+                                self.fx.push(Fx::Copy(a.output.clone()));
+                            }
+                            a
+                        });
+                        self.on_job(JobResult::Alchemy(r), now);
+                    }
+                    None => self.fx.push(Fx::Job(Job::Alchemy)),
+                }
             }
             Act::Ocr => {
                 self.say("DRAG A BOX\nAROUND TEXT ★", 3.0);
@@ -3809,6 +4247,40 @@ THANK YOU ♥".into(), 3.0));
         if self.ghost() {
             p.dy -= 4 + ((t / 6) % 2) as i32;
         }
+        // flying through the air / winding up for a jump
+        if let Some(a) = &self.air {
+            p.body = Body::Pounce;
+            p.walk = None;
+            p.paws = Paws::Down;
+            p.dy = 0;
+            p.facing = if a.vx < -1.0 { -1 } else if a.vx > 1.0 { 1 } else { p.facing };
+            let falling = a.vy > 0.0;
+            p.eyes = if falling && a.vy > 900.0 { Eyes::Wide } else { Eyes::Open };
+            p.mouth = if falling { Mouth::Open } else { Mouth::Smile };
+            p.ears = if falling { Ears::Flat } else { Ears::Up };
+            p.tail_phase = tf * 0.9;
+            p.squash = if falling { 1.12 } else { 1.18 };
+        } else if let Some((_, tx, _)) = self.pending_jump {
+            p.body = Body::Crouch;
+            p.walk = None;
+            p.facing = if tx < self.feet().0 { -1 } else { 1 };
+            p.wiggle = if t % 2 == 0 { 1.0 } else { 0.0 };
+            p.eyes = Eyes::Wide;
+            p.squash = 0.88;
+        } else if self.mode == Mode::Walk && (self.nav.is_some() || self.busy()) {
+            // driven by navigation or a chase: always walking/running
+            p.body = Body::Stand;
+            p.paws = Paws::Down;
+            let fast = self.walk_speed > 3;
+            p.walk = Some(tf * if fast { 2.2 } else if self.walk_speed > 1 { 1.3 } else { 0.9 });
+            p.facing = if self.walk_to.map(|x| x < self.win.0).unwrap_or(p.facing < 0) { -1 } else { 1 };
+            p.tail_phase = tf * 0.6;
+            p.dy = if (t / 2) % 2 == 0 { 0 } else { -1 };
+            if fast {
+                p.eyes = Eyes::Wide;
+                p.ears = Ears::Flat;
+            }
+        }
         if matches!(self.temp, Some(t) if t > 85.0) && p.body == Body::Sit && p.paws == Paws::Down {
             p.paws = if (t / 3) % 2 == 0 { Paws::RightUp } else { Paws::Down }; // fanning
             p.mouth = Mouth::Open;
@@ -3845,12 +4317,8 @@ THANK YOU ♥".into(), 3.0));
         let cx = CAT_CX as f32;
         match &self.fun {
             Fun::None => {}
-            Fun::Laser { .. } | Fun::Zoomies { .. } => {
-                let moving = self.pointer.map(|(px, _)| {
-                    let target = (px - CAT_CX * self.scale).clamp(self.min_x(), self.corner.0.max(self.home().0));
-                    (target - self.win.0).abs() > self.scale * 3
-                });
-                let running = matches!(self.fun, Fun::Zoomies { .. }) || moving.unwrap_or(false);
+            Fun::Laser { .. } | Fun::Zoomies { .. } | Fun::Ball { .. } => {
+                let running = matches!(self.fun, Fun::Zoomies { .. });
                 if running {
                     p.body = Body::Stand;
                     p.walk = Some(tf * 2.2);
@@ -3858,15 +4326,20 @@ THANK YOU ♥".into(), 3.0));
                     p.tail_phase = tf * 0.9;
                     p.facing = match self.fun {
                         Fun::Zoomies { dir, .. } => dir,
-                        _ => {
-                            let px = self.pointer.map(|p| p.0).unwrap_or(0);
-                            if px < self.win.0 + CAT_CX * self.scale { -1 } else { 1 }
-                        }
+                        _ => 1,
                     };
                     p.dy = if (t / 2) % 2 == 0 { 0 } else { -2 };
                 } else {
                     let cyc = t % 16;
-                    p.facing = -1;
+                    // face the dot / ball
+                    let target = match self.fun {
+                        Fun::Ball { .. } => self.ball.map(|b| b.x as i32),
+                        _ => self.laser.map(|l| l.0 as i32).or(self.pointer.map(|p| p.0)),
+                    };
+                    p.facing = match target {
+                        Some(x) if x > self.feet().0 => 1,
+                        _ => -1,
+                    };
                     p.eyes = Eyes::Wide;
                     if (10..14).contains(&cyc) {
                         p.body = Body::Pounce;
@@ -4102,7 +4575,7 @@ THANK YOU ♥".into(), 3.0));
     }
 
     fn bubble_text(&self, now: f64) -> Option<String> {
-        if self.menu.is_some() {
+        if self.menu.is_some() || self.belt.is_some() {
             return None;
         }
         if let Some((s, until)) = &self.bubble {
@@ -4191,6 +4664,7 @@ THANK YOU ♥".into(), 3.0));
 
         let p = self.pose();
         let head = cat::draw(cv, &p, CAT_CX, g);
+        self.head_y.set(head.top);
         if art::is_comic() {
             self.cartoon_fx(cv, &p, &head);
         }
@@ -4379,9 +4853,18 @@ THANK YOU ♥".into(), 3.0));
                 art::draw_text(cv, &txt, CAT_CX - w / 2, head.top - 8, b'z');
             }
         }
+        self.draw_belt(cv);
         if let Some(txt) = self.bubble_text(now) {
             let anchor = if matches!(self.fun, Fun::Hide { stage: 1, .. }) { g - 22 } else { head.top - 1 };
-            art::draw_bubble(cv, &txt, CAT_CX, anchor);
+            // keep the bubble on screen when she's near a screen edge
+            let s = self.scale.max(1);
+            let d = cv.d as i32;
+            let vis0 = ((self.wa.0 - self.win.0) / s * d).max(0);
+            let vis1 = ((self.wa.0 + self.wa.2 - self.win.0) / s * d).min(cv.w as i32);
+            let r = art::draw_bubble_ex(cv, &txt, CAT_CX, anchor, self.bubble_button(), (vis0 + d, vis1 - d));
+            self.bubble_rect.set(r);
+        } else {
+            self.bubble_rect.set((0, 0, 0, 0));
         }
         if let Some(m) = &self.menu {
             let labels: Vec<String> = m.items.iter().map(|i| i.0.clone()).collect();
@@ -4534,6 +5017,11 @@ THANK YOU ♥".into(), 3.0));
             brk: None,
             sabotage: None,
             notify: None,
+            activity: 2,
+            roam: true,
+            clip_helper: true,
+            notes: Vec::new(),
+            reminders: Vec::new(),
         };
         let mut b = Brain::new(cfg, st, 1, (0, 0, 1000, 1000), 0.0);
         b.fx.clear();
@@ -4791,7 +5279,7 @@ impl Brain {
         let running = (self.mode == Mode::Walk && self.walk_speed > 1)
             || matches!(self.fun, Fun::Zoomies { .. })
             || self.mode == Mode::Spin
-            || (matches!(self.fun, Fun::Laser { .. }) && p.body == Body::Stand);
+            || (matches!(self.fun, Fun::Laser { .. } | Fun::Ball { .. }) && p.body == Body::Stand && self.mode == Mode::Walk);
         if running {
             let back = -(p.facing as f32);
             for (i, y) in [6.0f32, 12.0, 18.0].iter().enumerate() {
@@ -4998,6 +5486,138 @@ mod tests {
             }
         }
         assert!(dogify("MEOW! HSSS").contains("WOOF"));
+    }
+
+    #[test]
+    fn world_physics_and_games() {
+        let mut b = Brain::bare();
+        let mut cv = Canvas::new(W, H, 3);
+        let mut now = 3_000_000.0;
+        b.st.roam = true;
+        let s = b.scale;
+        let fl = b.floor();
+        let run = |b: &mut Brain, secs: f32, now: &mut f64, cv: &mut Canvas| {
+            for _ in 0..(secs * 60.0) as u32 {
+                *now += 1.0 / 60.0;
+                b.physics(*now);
+                if (*now * 8.0) as u64 != ((*now - 1.0 / 60.0) * 8.0) as u64 {
+                    b.tick(*now);
+                    b.cosmetics();
+                    b.render(cv, *now);
+                }
+                b.fx.clear();
+            }
+        };
+        // a window to climb on
+        let w = Plat { x0: 300, x1: 1100, y: fl.y - 260, id: 77 };
+        b.set_platforms(vec![w]);
+        run(&mut b, 1.0, &mut now, &mut cv);
+        assert_eq!(b.feet().1, fl.y, "starts on the floor");
+        b.go_to(700, w, 4);
+        run(&mut b, 25.0, &mut now, &mut cv);
+        assert_eq!(b.plat, 77, "jumped up onto the window");
+        assert_eq!(b.feet().1, w.y);
+        // the window moves: she rides along
+        let w2 = Plat { x0: 340, x1: 1140, y: w.y - 40, id: 77 };
+        let fx = b.feet().0;
+        b.set_platforms(vec![w2]);
+        assert_eq!(b.feet(), (fx + 40, w2.y), "rides the window");
+        // the window closes: she falls to the floor
+        b.set_platforms(vec![]);
+        run(&mut b, 3.0, &mut now, &mut cv);
+        assert_eq!(b.feet().1, fl.y, "fell down");
+        assert!(b.air.is_none());
+        // thrown into the air: lands again
+        b.on_down(1, CAT_CX, GROUND - 20, 500, 500, true, now);
+        b.on_motion(CAT_CX, GROUND - 20, 520, 300, true);
+        now += 0.05;
+        b.on_motion(CAT_CX, GROUND - 20, 560, 200, true);
+        b.on_up(1, now);
+        assert!(b.air.is_some(), "flies when let go mid-air");
+        run(&mut b, 4.0, &mut now, &mut cv);
+        assert!(b.air.is_none() && b.feet().1 == fl.y);
+        // laser: she runs toward the dot
+        b.set_platforms(vec![w]);
+        b.pointer = Some((fl.x0 + 200, fl.y - 10));
+        let start = b.feet().0;
+        b.act(Act::Laser, now);
+        run(&mut b, 6.0, &mut now, &mut cv);
+        assert!(b.laser.is_some());
+        assert!((b.feet().0 - (fl.x0 + 200)).abs() < (start - (fl.x0 + 200)).abs(), "chases the laser");
+        b.pointer = Some((700, w.y - 30));
+        let mut up = false;
+        for _ in 0..12 * 60 {
+            run(&mut b, 1.0 / 60.0, &mut now, &mut cv);
+            up |= b.plat == 77;
+        }
+        assert!(up && b.feet().1 <= w.y, "follows the laser up onto a window");
+        b.act(Act::Laser, now);
+        run(&mut b, 1.0, &mut now, &mut cv);
+        assert!(b.laser.is_none(), "laser toggles off");
+        // ball: spawn, throw, she plays
+        b.act(Act::Ball, now);
+        assert!(b.ball.is_some());
+        let bb = b.ball.unwrap();
+        b.toy_down(bb.x as i32, bb.y as i32, now);
+        b.toy_motion(bb.x as i32 + 40, bb.y as i32 - 40, now + 0.02);
+        b.toy_motion(bb.x as i32 + 120, bb.y as i32 - 80, now + 0.05);
+        b.toy_up(now + 0.06);
+        assert!(b.ball.unwrap().vx > 0.0, "ball thrown");
+        run(&mut b, 20.0, &mut now, &mut cv);
+        // commands
+        b.command("go to the left", now);
+        run(&mut b, 30.0, &mut now, &mut cv);
+        let (lo, hi) = b.x_range();
+        assert!(b.feet().0 < lo + (hi - lo) / 4, "went left");
+        b.command("remind me to stretch in 1 min", now);
+        assert_eq!(b.st.reminders.len(), 1);
+        b.command("remember the wifi password is on the fridge", now);
+        assert_eq!(b.st.notes.len(), 1);
+        b.command("where is the wifi password?", now);
+        assert!(b.bubble.as_ref().map(|x| x.0.to_lowercase().contains("fridge")).unwrap_or(false));
+        run(&mut b, 65.0, &mut now, &mut cv);
+        assert!(b.st.reminders.is_empty(), "reminder fired");
+        b.command("follow me", now);
+        assert!(b.follow);
+        b.command("stay", now);
+        assert!(!b.follow);
+        b.command("be hyper", now);
+        assert_eq!(b.st.activity, 3);
+        // clipboard helper offers to clean a tracking link; clicking the bubble copies it
+        b.st.clip_helper = true;
+        b.set_mode(Mode::Idle, 0.0);
+        b.on_clip("https://example.com/item?id=4&utm_source=news&fbclid=abc".into(), now);
+        assert!(b.bubble_button().is_some());
+        b.bubble_click(now);
+        assert_eq!(b.last_set_clip, "https://example.com/item?id=4");
+        assert_eq!(b.clip_hist.len(), 1);
+        // belt: hovering opens it, clicking a toy works
+        let (fx, fy) = b.feet();
+        b.pointer = Some((fx, fy - 20 * s));
+        b.command("stay", now);
+        run(&mut b, 1.5, &mut now, &mut cv);
+        assert!(b.belt.is_some(), "toy belt pops up on hover");
+        let (x, y) = b.belt_slots()[4];
+        let before = b.st.wear.clone();
+        b.on_down(1, x as i32, y as i32, 0, 0, true, now);
+        assert_ne!(b.st.wear, before, "outfit button changes outfit");
+        // the bar
+        b.act(Act::TalkBar, now);
+        for c in "come here".chars() {
+            b.bar_key(Key::Char(c), now);
+        }
+        b.bar_key(Key::Enter, now);
+        assert!(!b.bar_open());
+        assert!(b.nav.is_some());
+        let mut ui = crate::ui::Ui::new(BAR_W, BAR_H, 1.0);
+        b.act(Act::TalkBar, now);
+        b.bar_render(&mut ui, now);
+        // every activity level runs for a while without trouble
+        for lvl in 0..4 {
+            b.st.activity = lvl;
+            b.command("go", now);
+            run(&mut b, 40.0, &mut now, &mut cv);
+        }
     }
 
     #[test]

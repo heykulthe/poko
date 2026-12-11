@@ -8,6 +8,7 @@ use crate::Ev;
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::screensaver::ConnectionExt as _;
 use x11rb::protocol::shape::{self, ConnectionExt as _};
+use x11rb::protocol::xfixes::{self, ConnectionExt as _};
 use x11rb::protocol::xinput::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::*;
 use std::collections::HashMap;
@@ -40,6 +41,25 @@ pub struct Window {
     overlay: Option<(u32, u32)>,
     panel: Option<u32>,
     panel_prev32: Vec<u32>,
+    sprites: [Option<Sprite>; 2],
+    bar: Option<u32>,
+    bar_grabbed: bool,
+    bar_tries: u32,
+    bar_prev32: Vec<u32>,
+    keymap: Vec<[u32; 2]>,
+    min_keycode: u8,
+    clip_wait: u8,
+    clip_own: Option<Vec<u8>>,
+}
+
+/// A tiny extra window: the laser dot (click-through) or the ball (grabbable).
+struct Sprite {
+    id: u32,
+    w: u16,
+    h: u16,
+    prev: Vec<u8>,
+    pos: (i32, i32),
+    mapped: bool,
 }
 
 impl Window {
@@ -98,6 +118,15 @@ impl Window {
             overlay: None,
             panel: None,
             panel_prev32: Vec::new(),
+            sprites: [None, None],
+            bar: None,
+            bar_grabbed: false,
+            bar_tries: 0,
+            bar_prev32: Vec::new(),
+            keymap: Vec::new(),
+            min_keycode: 8,
+            clip_wait: 0,
+            clip_own: None,
         };
         let wa = w.work_area();
         w.scale = if scale_cfg > 0 { scale_cfg as usize } else { crate::auto_scale(wa.3) };
@@ -173,7 +202,37 @@ impl Window {
         loop {
             let ev = self.conn.poll_for_event().map_err(|e| format!("X11 connection lost: {e}"))?;
             let Some(ev) = ev else { break };
+            let sprite = |w: u32| self.sprites[1].as_ref().map(|s| s.id) == Some(w);
             match ev {
+                Event::KeyPress(e) if self.bar.is_some() => {
+                    if let Some(k) = self.translate_key(e.detail, u16::from(e.state)) {
+                        out.push(Ev::BarKey(k));
+                    }
+                }
+                Event::ButtonPress(e) if Some(e.event) == self.bar => {}
+                Event::Expose(e) if Some(e.window) == self.bar => self.bar_prev32.clear(),
+                Event::ButtonPress(e) if sprite(e.event) && e.detail == 1 => out.push(Ev::ToyDown { rx: e.root_x as i32, ry: e.root_y as i32 }),
+                Event::MotionNotify(e) if sprite(e.event) => out.push(Ev::ToyMotion { rx: e.root_x as i32, ry: e.root_y as i32 }),
+                Event::ButtonRelease(e) if sprite(e.event) && e.detail == 1 => out.push(Ev::ToyUp),
+                Event::ButtonPress(e) | Event::ButtonRelease(e) if sprite(e.event) => {}
+                Event::XfixesSelectionNotify(e) => {
+                    // someone copied something: ask what formats it offers first
+                    if e.owner != self.win && e.owner != 0 {
+                        let clip = self.atom("CLIPBOARD");
+                        let targets = self.atom("TARGETS");
+                        let prop = self.atom("POKO_SEL");
+                        let _ = self.conn.convert_selection(self.win, clip, targets, prop, e.timestamp);
+                        let _ = self.conn.flush();
+                        self.clip_wait = 1;
+                    }
+                }
+                Event::SelectionRequest(e) => self.serve_selection(e),
+                Event::SelectionClear(_) => self.clip_own = None,
+                Event::SelectionNotify(e) if e.requestor == self.win => {
+                    if let Some(t) = self.on_selection(e.property, e.target, e.time) {
+                        out.push(Ev::Clip(t));
+                    }
+                }
                 Event::ButtonPress(e) if Some(e.event) == self.panel => {
                     if e.detail == 1 {
                         out.push(Ev::PanelDown { x: e.event_x as i32, y: e.event_y as i32 })
@@ -510,6 +569,8 @@ impl Window {
         let (min, max) = (self.conn.setup().min_keycode, self.conn.setup().max_keycode);
         if let Some(r) = self.conn.get_keyboard_mapping(min, max - min + 1).ok().and_then(|c| c.reply().ok()) {
             let per = r.keysyms_per_keycode.max(1) as usize;
+            self.min_keycode = min;
+            self.keymap = r.keysyms.chunks(per).map(|c| [c.first().copied().unwrap_or(0), c.get(1).copied().unwrap_or(0)]).collect();
             for (i, chunk) in r.keysyms.chunks(per).enumerate() {
                 let kc = min + i as u8;
                 let sym = chunk.first().copied().unwrap_or(0);
@@ -517,7 +578,7 @@ impl Window {
                     self.backspace = kc;
                 }
                 if hotkeys {
-                    for ch in "lpsbnfmt".chars() {
+                    for ch in "lpsbnfmt vhr".chars() {
                         if sym == ch as u32 && !self.keys.iter().any(|k| k.1 == ch) {
                             self.keys.push((kc, ch));
                         }
@@ -529,6 +590,13 @@ impl Window {
             for extra in [ModMask::from(0u16), ModMask::LOCK, ModMask::M2, ModMask::LOCK | ModMask::M2] {
                 let _ = self.conn.grab_key(false, self.root, ModMask::M1 | ModMask::CONTROL | extra, kc, GrabMode::ASYNC, GrabMode::ASYNC);
             }
+        }
+        // clipboard changes (event driven, no polling)
+        if self.conn.extension_information(xfixes::X11_EXTENSION_NAME).ok().flatten().is_some()
+            && self.conn.xfixes_query_version(5, 0).ok().and_then(|c| c.reply().ok()).is_some()
+        {
+            let clip = self.atom("CLIPBOARD");
+            let _ = self.conn.xfixes_select_selection_input(self.win, clip, xfixes::SelectionEventMask::SET_SELECTION_OWNER);
         }
         if self.conn.extension_information(xinput::X11_EXTENSION_NAME).ok().flatten().is_some()
             && self.conn.xinput_xi_query_version(2, 2).ok().and_then(|c| c.reply().ok()).is_some()
@@ -686,6 +754,369 @@ impl Window {
         let _ = self.conn.flush();
         self.overlay = Some((w, cmap));
         true
+    }
+
+    // ---------------------------------------------------------- clipboard
+
+    /// A selection conversion arrived: TARGETS first, then the text itself.
+    fn on_selection(&mut self, prop: u32, target: u32, time: u32) -> Option<String> {
+        if prop == 0 || self.clip_wait == 0 {
+            self.clip_wait = 0;
+            return None;
+        }
+        let r = self.conn.get_property(true, self.win, prop, AtomEnum::ANY, 0, 256 * 1024 / 4).ok()?.reply().ok()?;
+        let targets = self.atom("TARGETS");
+        if target == targets {
+            let list: Vec<u32> = r.value32().map(|v| v.collect()).unwrap_or_default();
+            // password managers mark secrets: never look at those
+            for secret in ["x-kde-passwordManagerHint", "PASSWORD"] {
+                let a = self.atom(secret);
+                if a != 0 && list.contains(&a) {
+                    self.clip_wait = 0;
+                    return None;
+                }
+            }
+            let utf8 = self.atom("UTF8_STRING");
+            let want = if list.contains(&utf8) { utf8 } else if list.contains(&u32::from(AtomEnum::STRING)) { AtomEnum::STRING.into() } else { 0 };
+            if want == 0 {
+                self.clip_wait = 0;
+                return None;
+            }
+            let clip = self.atom("CLIPBOARD");
+            let _ = self.conn.convert_selection(self.win, clip, want, prop, time);
+            let _ = self.conn.flush();
+            self.clip_wait = 2;
+            return None;
+        }
+        self.clip_wait = 0;
+        let incr = self.atom("INCR");
+        if r.type_ == incr || r.bytes_after > 0 {
+            return None; // huge: not interesting
+        }
+        let t = String::from_utf8_lossy(&r.value).to_string();
+        (!t.trim().is_empty()).then_some(t)
+    }
+
+    /// Put text on the clipboard ourselves (no xclip / wl-copy needed).
+    pub fn set_clipboard(&mut self, text: &str) {
+        let clip = self.atom("CLIPBOARD");
+        self.clip_own = Some(text.as_bytes().to_vec());
+        let _ = self.conn.set_selection_owner(self.win, clip, x11rb::CURRENT_TIME);
+        let _ = self.conn.flush();
+    }
+
+    fn serve_selection(&mut self, e: SelectionRequestEvent) {
+        let targets = self.atom("TARGETS");
+        let utf8 = self.atom("UTF8_STRING");
+        let text_atom = self.atom("TEXT");
+        let string: u32 = AtomEnum::STRING.into();
+        let prop = if e.property == 0 { e.target } else { e.property };
+        let mut ok = false;
+        if let Some(data) = &self.clip_own {
+            if e.target == targets {
+                let _ = self.conn.change_property32(PropMode::REPLACE, e.requestor, prop, AtomEnum::ATOM, &[targets, utf8, string, text_atom]);
+                ok = true;
+            } else if e.target == utf8 || e.target == string || e.target == text_atom {
+                let ty = if e.target == string { string } else { utf8 };
+                let _ = self.conn.change_property8(PropMode::REPLACE, e.requestor, prop, ty, data);
+                ok = true;
+            }
+        }
+        let ev = SelectionNotifyEvent {
+            response_type: SELECTION_NOTIFY_EVENT,
+            sequence: 0,
+            time: e.time,
+            requestor: e.requestor,
+            selection: e.selection,
+            target: e.target,
+            property: if ok { prop } else { x11rb::NONE },
+        };
+        let _ = self.conn.send_event(false, e.requestor, EventMask::NO_EVENT, ev);
+        let _ = self.conn.flush();
+    }
+
+    // ---------------------------------------------------------- sprites (laser, ball)
+
+    /// Show sprite `k` centred at a screen point, or hide it.
+    pub fn sprite(&mut self, k: usize, at: Option<(i32, i32)>, cv: &Canvas, input: bool) {
+        let Some((x, y)) = at else {
+            if let Some(sp) = &mut self.sprites[k] {
+                if sp.mapped {
+                    sp.mapped = false;
+                    let _ = self.conn.unmap_window(sp.id);
+                    let _ = self.conn.flush();
+                }
+            }
+            return;
+        };
+        let (w, h) = (cv.w as u16, cv.h as u16);
+        if self.sprites[k].as_ref().map(|s| (s.w, s.h) != (w, h)).unwrap_or(true) {
+            if let Some(old) = self.sprites[k].take() {
+                let _ = self.conn.destroy_window(old.id);
+            }
+            let Ok(id) = self.conn.generate_id() else { return };
+            let mask = if input { EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION } else { EventMask::NO_EVENT };
+            let _ = self.conn.create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                id,
+                self.root,
+                0,
+                0,
+                w,
+                h,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new().override_redirect(1).background_pixmap(x11rb::NONE).event_mask(mask),
+            );
+            if self.has_shape {
+                let _ = self.conn.shape_rectangles(shape::SO::SET, shape::SK::BOUNDING, ClipOrdering::UNSORTED, id, 0, 0, &[]);
+                if !input {
+                    let _ = self.conn.shape_rectangles(shape::SO::SET, shape::SK::INPUT, ClipOrdering::UNSORTED, id, 0, 0, &[]);
+                }
+            }
+            self.sprites[k] = Some(Sprite { id, w, h, prev: Vec::new(), pos: (i32::MIN, 0), mapped: false });
+        }
+        let Some(sp) = &mut self.sprites[k] else { return };
+        let id = sp.id;
+        let pos = (x - w as i32 / 2, y - h as i32 / 2);
+        if pos != sp.pos {
+            sp.pos = pos;
+            let _ = self.conn.configure_window(id, &ConfigureWindowAux::new().x(pos.0).y(pos.1).stack_mode(StackMode::ABOVE));
+        }
+        if sp.prev != cv.px || !sp.mapped {
+            if self.has_shape {
+                let runs: Vec<Vec<(i32, i32)>> = (0..cv.h).map(|y| row_runs(&cv.px, cv.w, y, cv.h)).collect();
+                let rects = runs_to_rects(&runs);
+                let _ = self.conn.shape_rectangles(shape::SO::SET, shape::SK::BOUNDING, ClipOrdering::YX_BANDED, id, 0, 0, &rects);
+            }
+            if !sp.mapped {
+                sp.mapped = true;
+                let _ = self.conn.map_window(id);
+            }
+            self.buf.clear();
+            for &c in &cv.px {
+                let v = rgba(c);
+                self.buf.extend_from_slice(&[v[2], v[1], v[0], 0]);
+            }
+            let _ = self.conn.put_image(ImageFormat::Z_PIXMAP, id, self.gc, w, h, 0, 0, 0, self.depth, &self.buf);
+            sp.prev.clear();
+            sp.prev.extend_from_slice(&cv.px);
+        }
+        let _ = self.conn.flush();
+    }
+
+    // ---------------------------------------------------------- "Tell Poko…" bar
+
+    pub fn bar_scale(&self) -> f32 {
+        self.panel_scale()
+    }
+
+    pub fn open_bar(&mut self, w: usize, h: usize, s: f32) {
+        if self.bar.is_some() {
+            return;
+        }
+        let Ok(id) = self.conn.generate_id() else { return };
+        let wa = self.work_area();
+        let x = wa.0 + (wa.2 - w as i32) / 2;
+        let y = wa.1 + wa.3 / 4;
+        let _ = self.conn.create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            id,
+            self.root,
+            x as i16,
+            y as i16,
+            w as u16,
+            h as u16,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new()
+                .override_redirect(1)
+                .background_pixel(0xfbfbfd)
+                .event_mask(EventMask::KEY_PRESS | EventMask::BUTTON_PRESS | EventMask::EXPOSURE),
+        );
+        if self.has_shape {
+            // rounded corners
+            let r = (18.0 * s) as i32;
+            let mut rects = Vec::new();
+            for yy in 0..h as i32 {
+                let dy = if yy < r { r - yy } else if yy >= h as i32 - r { yy - (h as i32 - r - 1) } else { 0 };
+                let inset = if dy > 0 { r - (((r * r - dy * dy) as f32).max(0.0).sqrt() as i32) } else { 0 };
+                rects.push(Rectangle { x: inset as i16, y: yy as i16, width: (w as i32 - 2 * inset).max(1) as u16, height: 1 });
+            }
+            let _ = self.conn.shape_rectangles(shape::SO::SET, shape::SK::BOUNDING, ClipOrdering::YX_BANDED, id, 0, 0, &rects);
+        }
+        let _ = self.conn.change_property8(PropMode::REPLACE, id, AtomEnum::WM_NAME, AtomEnum::STRING, b"Tell Poko");
+        let _ = self.conn.map_window(id);
+        let _ = self.conn.configure_window(id, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
+        let _ = self.conn.flush();
+        self.bar = Some(id);
+        self.bar_grabbed = false;
+        self.bar_tries = 0;
+        self.bar_prev32.clear();
+        self.grab_bar_keyboard();
+    }
+
+    fn grab_bar_keyboard(&mut self) {
+        let Some(id) = self.bar else { return };
+        if self.bar_grabbed {
+            return;
+        }
+        self.bar_tries += 1;
+        let ok = self
+            .conn
+            .grab_keyboard(true, id, x11rb::CURRENT_TIME, GrabMode::ASYNC, GrabMode::ASYNC)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| r.status == GrabStatus::SUCCESS)
+            .unwrap_or(false);
+        self.bar_grabbed = ok;
+        if ok {
+            let _ = self.conn.set_input_focus(InputFocus::PARENT, id, x11rb::CURRENT_TIME);
+        }
+        let _ = self.conn.flush();
+    }
+
+    pub fn present_bar(&mut self, ui: &crate::ui::Ui) {
+        let Some(id) = self.bar else { return };
+        if !self.bar_grabbed {
+            self.grab_bar_keyboard();
+        }
+        if self.bar_prev32 == ui.px {
+            return;
+        }
+        let max_rows = ((self.max_req.saturating_sub(64)) / (ui.w * 4)).max(1);
+        let mut y0 = 0;
+        while y0 < ui.h {
+            let y1 = (y0 + max_rows).min(ui.h);
+            self.buf.clear();
+            for &v in &ui.px[y0 * ui.w..y1 * ui.w] {
+                self.buf.extend_from_slice(&[v as u8, (v >> 8) as u8, (v >> 16) as u8, 0]);
+            }
+            let _ = self.conn.put_image(ImageFormat::Z_PIXMAP, id, self.gc, ui.w as u16, (y1 - y0) as u16, 0, y0 as i16, 0, self.depth, &self.buf);
+            y0 = y1;
+        }
+        self.bar_prev32.clear();
+        self.bar_prev32.extend_from_slice(&ui.px);
+        let _ = self.conn.flush();
+    }
+
+    /// The compositor never let us have the keyboard (some Wayland desktops).
+    pub fn bar_failed(&self) -> bool {
+        self.bar.is_some() && !self.bar_grabbed && self.bar_tries > 12
+    }
+
+    pub fn close_bar(&mut self) {
+        if let Some(id) = self.bar.take() {
+            let _ = self.conn.ungrab_keyboard(x11rb::CURRENT_TIME);
+            let _ = self.conn.destroy_window(id);
+            let _ = self.conn.flush();
+        }
+        self.bar_prev32 = Vec::new();
+    }
+
+    /// Keycode + modifiers -> a key for the bar (US-style keymap lookup).
+    fn translate_key(&self, kc: u8, state: u16) -> Option<crate::brain::Key> {
+        use crate::brain::Key;
+        let syms = *self.keymap.get(kc.checked_sub(self.min_keycode)? as usize)?;
+        let shift = state & u16::from(ModMask::SHIFT) != 0;
+        let lock = state & u16::from(ModMask::LOCK) != 0;
+        let ctrl = state & u16::from(ModMask::CONTROL) != 0;
+        let base = syms[0];
+        let letter = (0x61..=0x7a).contains(&base);
+        let sym = if (shift ^ (lock && letter)) && syms[1] != 0 { syms[1] } else { base };
+        if ctrl {
+            return match base {
+                0x75 => Some(Key::ClearLine),
+                0x77 | 0xff08 => Some(Key::DeleteWord),
+                0x76 => Some(Key::Paste(String::new())),
+                0x63 | 0x67 => Some(Key::Esc),
+                _ => None,
+            };
+        }
+        Some(match sym {
+            0xff08 => Key::Back,
+            0xff0d | 0xff8d => Key::Enter,
+            0xff1b => Key::Esc,
+            0xff52 => Key::Up,
+            0xff54 => Key::Down,
+            0x20..=0x7e | 0xa0..=0xff => Key::Char(char::from_u32(sym)?),
+            0x0100_0000..=0x0110_ffff => Key::Char(char::from_u32(sym - 0x0100_0000)?),
+            _ => return None,
+        })
+    }
+
+    // ---------------------------------------------------------- the world: window tops
+
+    /// Top edges of visible windows (unobstructed parts), as walkable platforms.
+    pub fn platforms(&mut self) -> Vec<crate::brain::Plat> {
+        let root = self.root;
+        let list = self.prop32(root, "_NET_CLIENT_LIST_STACKING", AtomEnum::WINDOW, 1024);
+        if list.is_empty() {
+            return Vec::new();
+        }
+        let desk = self.prop32(root, "_NET_CURRENT_DESKTOP", AtomEnum::CARDINAL, 1).first().copied();
+        let (a_type, a_state, a_desk, a_frame, a_gtk) = (
+            self.atom("_NET_WM_WINDOW_TYPE"),
+            self.atom("_NET_WM_STATE"),
+            self.atom("_NET_WM_DESKTOP"),
+            self.atom("_NET_FRAME_EXTENTS"),
+            self.atom("_GTK_FRAME_EXTENTS"),
+        );
+        let okty = [self.atom("_NET_WM_WINDOW_TYPE_NORMAL"), self.atom("_NET_WM_WINDOW_TYPE_DIALOG"), self.atom("_NET_WM_WINDOW_TYPE_UTILITY")];
+        let hidden = self.atom("_NET_WM_STATE_HIDDEN");
+        let full = self.atom("_NET_WM_STATE_FULLSCREEN");
+        // pipeline every request, then read the replies (one round trip in total)
+        let c = &self.conn;
+        let mut pend = Vec::new();
+        for &w in &list {
+            if w == self.win || Some(w) == self.panel {
+                continue;
+            }
+            pend.push((
+                w,
+                c.get_property(false, w, a_type, AtomEnum::ATOM, 0, 8).ok(),
+                c.get_property(false, w, a_state, AtomEnum::ATOM, 0, 16).ok(),
+                c.get_property(false, w, a_desk, AtomEnum::CARDINAL, 0, 1).ok(),
+                c.get_property(false, w, a_frame, AtomEnum::CARDINAL, 0, 4).ok(),
+                c.get_property(false, w, a_gtk, AtomEnum::CARDINAL, 0, 4).ok(),
+                c.get_geometry(w).ok(),
+                c.translate_coordinates(w, root, 0, 0).ok(),
+                c.get_window_attributes(w).ok(),
+            ));
+        }
+        let v32 = |r: Option<GetPropertyReply>| -> Vec<u32> { r.and_then(|r| r.value32().map(|v| v.collect())).unwrap_or_default() };
+        // (x, y, w, h, id, platform?) bottom to top
+        let mut rects: Vec<(i32, i32, i32, i32, u32, bool)> = Vec::new();
+        for (w, ty, st, dk, fr, gtk, geo, tr, attr) in pend {
+            let ty = v32(ty.and_then(|c| c.reply().ok()));
+            let st = v32(st.and_then(|c| c.reply().ok()));
+            let dk = v32(dk.and_then(|c| c.reply().ok()));
+            let fr = v32(fr.and_then(|c| c.reply().ok()));
+            let gtk = v32(gtk.and_then(|c| c.reply().ok()));
+            let (Some(g), Some(t), Some(a)) = (geo.and_then(|c| c.reply().ok()), tr.and_then(|c| c.reply().ok()), attr.and_then(|c| c.reply().ok())) else { continue };
+            if a.map_state != MapState::VIEWABLE || st.contains(&hidden) {
+                continue;
+            }
+            if let (Some(cur), Some(&d)) = (desk, dk.first()) {
+                if d != cur && d != 0xFFFF_FFFF {
+                    continue;
+                }
+            }
+            let (l, r, tp, b) = if fr.len() == 4 { (fr[0] as i32, fr[1] as i32, fr[2] as i32, fr[3] as i32) } else { (0, 0, 0, 0) };
+            let (gl, gr, gt, gb) = if gtk.len() == 4 { (gtk[0] as i32, gtk[1] as i32, gtk[2] as i32, gtk[3] as i32) } else { (0, 0, 0, 0) };
+            let x = t.dst_x as i32 - l + gl;
+            let y = t.dst_y as i32 - tp + gt;
+            let ww = g.width as i32 + l + r - gl - gr;
+            let hh = g.height as i32 + tp + b - gt - gb;
+            if ww < 80 || hh < 40 {
+                continue;
+            }
+            let walkable = (ty.is_empty() || ty.iter().any(|t| okty.contains(t))) && !st.contains(&full);
+            rects.push((x, y, ww, hh, w, walkable));
+        }
+        crate::brain::top_edges(&rects)
     }
 
     /// Global mouse position (root coordinates).

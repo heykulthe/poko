@@ -229,6 +229,14 @@ pub struct State {
     pub brk: Option<(f64, f64, f64)>,
     pub sabotage: Option<bool>,
     pub notify: Option<bool>,
+    /// 0 chill, 1 normal, 2 playful, 3 hyper
+    pub activity: u8,
+    pub roam: bool,
+    pub clip_helper: bool,
+    /// things you asked her to remember: (when, text)
+    pub notes: Vec<(f64, String)>,
+    /// (due, text)
+    pub reminders: Vec<(f64, String)>,
 }
 
 impl State {
@@ -277,6 +285,47 @@ impl State {
             }),
             sabotage: m.get("sabotage").and_then(|v| v.parse().ok()),
             notify: m.get("notify").and_then(|v| v.parse().ok()),
+            activity: get(&m, "activity", 2u8).min(3),
+            roam: get(&m, "roam", true),
+            clip_helper: get(&m, "clip_helper", true),
+            notes: Vec::new(),
+            reminders: Vec::new(),
+        }
+        .with_memory()
+    }
+
+    /// Notes and reminders live in their own file, one per line:
+    /// `note <epoch> <text>` / `remind <epoch> <text>`.
+    fn with_memory(mut self) -> State {
+        let text = fs::read_to_string(config_dir().join("memory.txt")).unwrap_or_default();
+        for line in text.lines() {
+            let mut it = line.splitn(3, ' ');
+            let (Some(kind), Some(t), Some(txt)) = (it.next(), it.next(), it.next()) else { continue };
+            let Ok(t) = t.parse::<f64>() else { continue };
+            match kind {
+                "note" => self.notes.push((t, txt.to_string())),
+                "remind" => self.reminders.push((t, txt.to_string())),
+                _ => {}
+            }
+        }
+        self
+    }
+
+    pub fn save_memory(&self) {
+        if cfg!(test) {
+            return;
+        }
+        let mut s = String::from("# Things Poko remembers for you. One per line; edit freely.\n");
+        for (t, n) in &self.notes {
+            s += &format!("note {t:.0} {}\n", n.replace('\n', " "));
+        }
+        for (t, n) in &self.reminders {
+            s += &format!("remind {t:.0} {}\n", n.replace('\n', " "));
+        }
+        let _ = fs::create_dir_all(config_dir());
+        let tmp = config_dir().join("memory.txt.tmp");
+        if fs::write(&tmp, s).is_ok() {
+            let _ = fs::rename(tmp, config_dir().join("memory.txt"));
         }
     }
 
@@ -295,6 +344,7 @@ impl State {
         );
         s += &format!("soul = {}\nlast_fed = {:.0}\nscale = {}\n", self.soul.replace('\n', " "), self.last_fed, self.scale);
         s += &format!("species = {}\nstyle = {}\n", self.species, self.style);
+        s += &format!("activity = {}\nroam = {}\nclip_helper = {}\n", self.activity, self.roam, self.clip_helper);
         if let Some((a, b, c)) = self.brk {
             s += &format!("brk = {a},{b},{c}\n");
         }

@@ -8,10 +8,14 @@ use objc2::rc::{autoreleasepool, Retained};
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSBitmapImageRep, NSColor, NSDeviceRGBColorSpace,
-    NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSImage, NSImageScaling, NSImageView, NSScreen, NSWindow,
-    NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSImage, NSImageScaling, NSImageView, NSPasteboard,
+    NSPasteboardTypeString, NSScreen, NSWindow, NSWindowButton, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSWindowTitleVisibility,
 };
-use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSSize};
+use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSSize, NSString};
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Instant;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -20,11 +24,252 @@ struct CGPoint {
     y: f64,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CGRect {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
+type CFRef = *const c_void;
+
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
     fn CGEventSourceSecondsSinceLastEventType(state: i32, event_type: u32) -> f64;
     fn CGWarpMouseCursorPosition(p: CGPoint) -> i32;
     fn CGAssociateMouseAndMouseCursorPosition(connected: u8) -> i32;
+    fn CGWindowListCopyWindowInfo(option: u32, relative_to: u32) -> CFRef;
+    fn CGRectMakeWithDictionaryRepresentation(dict: CFRef, rect: *mut CGRect) -> bool;
+    static kCGWindowBounds: CFRef;
+    static kCGWindowLayer: CFRef;
+    static kCGWindowOwnerPID: CFRef;
+    static kCGWindowNumber: CFRef;
+    static kCGWindowOwnerName: CFRef;
+    static kCGWindowName: CFRef;
+    static kCGWindowAlpha: CFRef;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    fn CFArrayGetCount(a: CFRef) -> isize;
+    fn CFArrayGetValueAtIndex(a: CFRef, i: isize) -> CFRef;
+    fn CFDictionaryGetValue(d: CFRef, k: CFRef) -> CFRef;
+    fn CFNumberGetValue(n: CFRef, ty: isize, out: *mut c_void) -> bool;
+    fn CFStringGetCString(s: CFRef, buf: *mut u8, size: isize, encoding: u32) -> bool;
+    fn CFRelease(p: CFRef);
+}
+
+#[repr(C)]
+struct EventTypeSpec {
+    class: u32,
+    kind: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct EventHotKeyID {
+    signature: u32,
+    id: u32,
+}
+
+type HandlerFn = extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> i32;
+
+#[link(name = "Carbon", kind = "framework")]
+extern "C" {
+    fn GetApplicationEventTarget() -> *mut c_void;
+    fn InstallEventHandler(target: *mut c_void, handler: HandlerFn, n: u32, list: *const EventTypeSpec, user: *mut c_void, out: *mut *mut c_void) -> i32;
+    fn RegisterEventHotKey(code: u32, mods: u32, id: EventHotKeyID, target: *mut c_void, options: u32, out: *mut *mut c_void) -> i32;
+    fn GetEventParameter(ev: *mut c_void, name: u32, ty: u32, out_ty: *mut u32, size: usize, out_size: *mut usize, data: *mut c_void) -> i32;
+}
+
+const fn fourcc(s: &[u8; 4]) -> u32 {
+    ((s[0] as u32) << 24) | ((s[1] as u32) << 16) | ((s[2] as u32) << 8) | s[3] as u32
+}
+
+/// Ctrl+Option hotkeys: (virtual key code, action key).
+const HOTKEYS: [(u32, char); 12] = [
+    (49, ' '),
+    (37, 'l'),
+    (4, 'h'),
+    (9, 'v'),
+    (15, 'r'),
+    (35, 'p'),
+    (1, 's'),
+    (3, 'f'),
+    (46, 'm'),
+    (17, 't'),
+    (11, 'b'),
+    (45, 'n'),
+];
+
+/// Hotkeys pressed since the last poll (bit i = HOTKEYS[i]).
+static HOTKEY_HITS: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn on_hotkey(_call: *mut c_void, ev: *mut c_void, _user: *mut c_void) -> i32 {
+    let mut id = EventHotKeyID::default();
+    let ok = unsafe {
+        GetEventParameter(
+            ev,
+            fourcc(b"----"),
+            fourcc(b"hkid"),
+            std::ptr::null_mut(),
+            std::mem::size_of::<EventHotKeyID>(),
+            std::ptr::null_mut(),
+            &mut id as *mut EventHotKeyID as *mut c_void,
+        )
+    };
+    if ok == 0 && id.id < 32 {
+        HOTKEY_HITS.fetch_or(1 << id.id, Ordering::SeqCst);
+    }
+    0
+}
+
+fn cf_i64(d: CFRef, key: CFRef) -> Option<i64> {
+    unsafe {
+        let v = CFDictionaryGetValue(d, key);
+        if v.is_null() {
+            return None;
+        }
+        let mut out: i64 = 0;
+        CFNumberGetValue(v, 4, &mut out as *mut i64 as *mut c_void).then_some(out)
+    }
+}
+
+fn cf_f64(d: CFRef, key: CFRef) -> Option<f64> {
+    unsafe {
+        let v = CFDictionaryGetValue(d, key);
+        if v.is_null() {
+            return None;
+        }
+        let mut out: f64 = 0.0;
+        CFNumberGetValue(v, 13, &mut out as *mut f64 as *mut c_void).then_some(out)
+    }
+}
+
+fn cf_string(d: CFRef, key: CFRef) -> String {
+    unsafe {
+        let v = CFDictionaryGetValue(d, key);
+        if v.is_null() {
+            return String::new();
+        }
+        let mut buf = [0u8; 512];
+        if !CFStringGetCString(v, buf.as_mut_ptr(), buf.len() as isize, 0x0800_0100) {
+            return String::new();
+        }
+        let n = buf.iter().position(|&b| b == 0).unwrap_or(0);
+        String::from_utf8_lossy(&buf[..n]).to_string()
+    }
+}
+
+/// On-screen normal windows of other apps, front to back: (x, y, w, h, id, owner - title).
+fn window_list() -> Vec<(i32, i32, i32, i32, u32, String)> {
+    let mut out = Vec::new();
+    unsafe {
+        // kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements
+        let list = CGWindowListCopyWindowInfo(1 | 16, 0);
+        if list.is_null() {
+            return out;
+        }
+        let me = std::process::id() as i64;
+        for i in 0..CFArrayGetCount(list) {
+            let d = CFArrayGetValueAtIndex(list, i);
+            if d.is_null() || cf_i64(d, kCGWindowLayer) != Some(0) || cf_i64(d, kCGWindowOwnerPID) == Some(me) {
+                continue;
+            }
+            if cf_f64(d, kCGWindowAlpha).map(|a| a < 0.1).unwrap_or(false) {
+                continue;
+            }
+            let b = CFDictionaryGetValue(d, kCGWindowBounds);
+            let mut r = CGRect::default();
+            if b.is_null() || !CGRectMakeWithDictionaryRepresentation(b, &mut r) {
+                continue;
+            }
+            let id = cf_i64(d, kCGWindowNumber).unwrap_or(0) as u32;
+            let owner = cf_string(d, kCGWindowOwnerName);
+            let name = cf_string(d, kCGWindowName);
+            let title = if name.is_empty() { owner } else { format!("{name} - {owner}") };
+            out.push((r.x as i32, r.y as i32, r.w as i32, r.h as i32, id, title));
+        }
+        CFRelease(list);
+    }
+    out
+}
+
+/// A clear, borderless, floating window holding an image view.
+fn clear_window(mtm: MainThreadMarker, rect: NSRect) -> (Retained<NSWindow>, Retained<NSImageView>) {
+    let win = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(NSWindow::alloc(mtm), rect, NSWindowStyleMask::Borderless, NSBackingStoreType::Buffered, false)
+    };
+    unsafe {
+        win.setReleasedWhenClosed(false);
+        win.setOpaque(false);
+        win.setBackgroundColor(Some(&NSColor::clearColor()));
+        win.setHasShadow(false);
+        win.setLevel(3); // NSFloatingWindowLevel
+        win.setCollectionBehavior(
+            NSWindowCollectionBehavior::CanJoinAllSpaces
+                | NSWindowCollectionBehavior::Stationary
+                | NSWindowCollectionBehavior::FullScreenAuxiliary
+                | NSWindowCollectionBehavior::IgnoresCycle,
+        );
+        win.setAcceptsMouseMovedEvents(true);
+    }
+    let view = NSImageView::initWithFrame(NSImageView::alloc(mtm), NSRect::new(NSPoint::new(0.0, 0.0), rect.size));
+    view.setImageScaling(NSImageScaling::ScaleAxesIndependently);
+    win.setContentView(Some(&view));
+    (win, view)
+}
+
+/// RGBA pixels -> an NSImage of the given point size.
+fn rgba_image(px: &[u8], pw: usize, ph: usize, w_pt: f64, h_pt: f64) -> Option<Retained<NSImage>> {
+    unsafe {
+        let rep = NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+            NSBitmapImageRep::alloc(),
+            std::ptr::null_mut(),
+            pw as isize,
+            ph as isize,
+            8,
+            4,
+            true,
+            false,
+            NSDeviceRGBColorSpace,
+            (pw * 4) as isize,
+            32,
+        )?;
+        let dst = rep.bitmapData();
+        if dst.is_null() {
+            return None;
+        }
+        std::ptr::copy_nonoverlapping(px.as_ptr(), dst, px.len().min(pw * ph * 4));
+        let img = NSImage::initWithSize(NSImage::alloc(), NSSize::new(w_pt, h_pt));
+        img.addRepresentation(&rep);
+        Some(img)
+    }
+}
+
+/// Palette canvas -> premultiplied RGBA, upscaled `bs` times for Retina.
+fn canvas_rgba(cv: &Canvas, bs: usize, out: &mut Vec<u8>) {
+    let (pw, ph) = (cv.w * bs, cv.h * bs);
+    out.resize(pw * ph * 4, 0);
+    for y in 0..ph {
+        for x in 0..pw {
+            let c = rgba(cv.px[(y / bs) * cv.w + x / bs]);
+            let i = (y * pw + x) * 4;
+            out[i..i + 4].copy_from_slice(if c[3] == 0 { &[0, 0, 0, 0] } else { &c });
+        }
+    }
+}
+
+struct Sprite {
+    win: Retained<NSWindow>,
+    view: Retained<NSImageView>,
+    w: usize,
+    h: usize,
+    prev: Vec<u8>,
+    pos: (i32, i32),
+    shown: bool,
 }
 
 pub struct Window {
@@ -42,6 +287,11 @@ pub struct Window {
     overlay: Option<Retained<NSWindow>>,
     panel: Option<(Retained<NSWindow>, Retained<NSImageView>, f64)>,
     panel_prev32: Vec<u32>,
+    sprites: [Option<Sprite>; 2],
+    bar: Option<(Retained<NSWindow>, Retained<NSImageView>, f64, Instant)>,
+    bar_prev32: Vec<u32>,
+    clip_count: isize,
+    clip_checked: Instant,
 }
 
 fn primary_height(mtm: MainThreadMarker) -> f64 {
@@ -105,6 +355,11 @@ impl Window {
             overlay: None,
             panel: None,
             panel_prev32: Vec::new(),
+            sprites: [None, None],
+            bar: None,
+            bar_prev32: Vec::new(),
+            clip_count: NSPasteboard::generalPasteboard().changeCount(),
+            clip_checked: Instant::now(),
         })
     }
 
@@ -136,6 +391,46 @@ impl Window {
             );
             let Some(ev) = ev else { break };
             let ty = ev.r#type();
+            let ev_win = ev.window(self.mtm).map(|w| Retained::as_ptr(&w));
+            // typing in the "Tell Poko…" bar
+            if let Some((b, _, _, _)) = &self.bar {
+                if ev_win == Some(Retained::as_ptr(b)) && ty == NSEventType::KeyDown {
+                    use crate::brain::Key;
+                    let code = ev.keyCode();
+                    let cmd = ev.modifierFlags().contains(NSEventModifierFlags::Command);
+                    let chars = ev.characters().map(|c| c.to_string()).unwrap_or_default();
+                    match code {
+                        36 | 76 => out.push(Ev::BarKey(Key::Enter)),
+                        53 => out.push(Ev::BarKey(Key::Esc)),
+                        51 => out.push(Ev::BarKey(if cmd { Key::ClearLine } else { Key::Back })),
+                        126 => out.push(Ev::BarKey(Key::Up)),
+                        125 => out.push(Ev::BarKey(Key::Down)),
+                        _ if cmd && chars == "v" => out.push(Ev::BarKey(Key::Paste(String::new()))),
+                        _ if cmd => {}
+                        _ => {
+                            for c in chars.chars().filter(|c| !c.is_control() && (*c as u32) < 0xF700) {
+                                out.push(Ev::BarKey(Key::Char(c)));
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+            // the ball: grab, drag, throw
+            if let Some(sp) = &self.sprites[1] {
+                if ev_win == Some(Retained::as_ptr(&sp.win)) {
+                    let m = NSEvent::mouseLocation();
+                    let (rx, ry) = (m.x as i32, (ph - m.y) as i32);
+                    match ty {
+                        NSEventType::LeftMouseDown => out.push(Ev::ToyDown { rx, ry }),
+                        NSEventType::LeftMouseDragged => out.push(Ev::ToyMotion { rx, ry }),
+                        NSEventType::LeftMouseUp => out.push(Ev::ToyUp),
+                        _ => {}
+                    }
+                    self.app.sendEvent(&ev);
+                    continue;
+                }
+            }
             if let Some((p, _, ph)) = &self.panel {
                 let on_panel = ev.window(self.mtm).map(|w| Retained::as_ptr(&w) == Retained::as_ptr(p)).unwrap_or(false);
                 if on_panel {
@@ -179,7 +474,171 @@ impl Window {
                 out.push(Ev::PanelClosed);
             }
         }
+        let hits = HOTKEY_HITS.swap(0, Ordering::SeqCst);
+        for (i, &(_, c)) in HOTKEYS.iter().enumerate() {
+            if hits & (1 << i) != 0 {
+                out.push(Ev::Hotkey(c));
+            }
+        }
+        // clicked away from the bar: it closes
+        if let Some((b, _, _, t)) = &self.bar {
+            if t.elapsed().as_secs_f32() > 0.6 && !b.isKeyWindow() {
+                out.push(Ev::BarKey(crate::brain::Key::Esc));
+            }
+        }
+        // clipboard: a cheap counter check, twice a second
+        if self.clip_checked.elapsed().as_millis() >= 500 {
+            self.clip_checked = Instant::now();
+            autoreleasepool(|_| {
+                let pb = NSPasteboard::generalPasteboard();
+                let n = pb.changeCount();
+                if n != self.clip_count {
+                    self.clip_count = n;
+                    // password managers mark secrets as concealed: never look at those
+                    let secret = pb
+                        .types()
+                        .map(|t| t.iter().any(|s| { let s = s.to_string(); s.contains("ConcealedType") || s.contains("TransientType") }))
+                        .unwrap_or(false);
+                    if !secret {
+                        if let Some(s) = pb.stringForType(unsafe { NSPasteboardTypeString }) {
+                            let s = s.to_string();
+                            if !s.trim().is_empty() && s.len() <= 256 * 1024 {
+                                out.push(Ev::Clip(s));
+                            }
+                        }
+                    }
+                }
+            });
+        }
         Ok(())
+    }
+
+    /// Show sprite `k` (0 laser: click-through, 1 ball: grabbable) centred at a point, or hide it.
+    pub fn sprite(&mut self, k: usize, at: Option<(i32, i32)>, cv: &Canvas, input: bool) {
+        let Some((x, y)) = at else {
+            if let Some(sp) = &mut self.sprites[k] {
+                if sp.shown {
+                    sp.shown = false;
+                    sp.win.orderOut(None);
+                }
+            }
+            return;
+        };
+        if self.sprites[k].as_ref().map(|s| (s.w, s.h) != (cv.w, cv.h)).unwrap_or(true) {
+            let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(cv.w as f64, cv.h as f64));
+            let (win, view) = clear_window(self.mtm, rect);
+            win.setIgnoresMouseEvents(!input);
+            self.sprites[k] = Some(Sprite { win, view, w: cv.w, h: cv.h, prev: Vec::new(), pos: (i32::MIN, 0), shown: false });
+        }
+        let ph = primary_height(self.mtm);
+        let bs = self.win.backingScaleFactor().round().max(1.0) as usize;
+        let Some(sp) = &mut self.sprites[k] else { return };
+        let pos = (x - sp.w as i32 / 2, y - sp.h as i32 / 2);
+        if pos != sp.pos {
+            sp.pos = pos;
+            sp.win.setFrameOrigin(NSPoint::new(pos.0 as f64, ph - pos.1 as f64 - sp.h as f64));
+        }
+        if sp.prev != cv.px {
+            sp.prev.clear();
+            sp.prev.extend_from_slice(&cv.px);
+            let mut px = Vec::new();
+            canvas_rgba(cv, bs, &mut px);
+            autoreleasepool(|_| {
+                if let Some(img) = rgba_image(&px, cv.w * bs, cv.h * bs, sp.w as f64, sp.h as f64) {
+                    sp.view.setImage(Some(&img));
+                }
+            });
+        }
+        if !sp.shown {
+            sp.shown = true;
+            sp.win.orderFrontRegardless();
+        }
+    }
+
+    // ---------------------------------------------------------- "Tell Poko…" bar
+
+    pub fn bar_scale(&self) -> f32 {
+        self.panel_scale()
+    }
+
+    pub fn open_bar(&mut self, w: usize, h: usize, s: f32) {
+        if self.bar.is_some() {
+            return;
+        }
+        let (pw, ph) = (w as f64 / s as f64, h as f64 / s as f64);
+        let vf = NSScreen::mainScreen(self.mtm).map(|s| s.visibleFrame());
+        let origin = vf
+            .map(|f| NSPoint::new(f.origin.x + (f.size.width - pw) / 2.0, f.origin.y + f.size.height * 0.75 - ph))
+            .unwrap_or(NSPoint::new(300.0, 500.0));
+        let rect = NSRect::new(origin, NSSize::new(pw, ph));
+        let b = unsafe {
+            NSWindow::initWithContentRect_styleMask_backing_defer(
+                NSWindow::alloc(self.mtm),
+                rect,
+                NSWindowStyleMask::Titled | NSWindowStyleMask::FullSizeContentView,
+                NSBackingStoreType::Buffered,
+                false,
+            )
+        };
+        unsafe {
+            b.setReleasedWhenClosed(false);
+            b.setLevel(3);
+        }
+        b.setTitlebarAppearsTransparent(true);
+        b.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+        b.setMovableByWindowBackground(true);
+        for btn in [NSWindowButton::CloseButton, NSWindowButton::MiniaturizeButton, NSWindowButton::ZoomButton] {
+            if let Some(x) = b.standardWindowButton(btn) {
+                x.setHidden(true);
+            }
+        }
+        b.setTitle(&NSString::from_str("Tell Poko"));
+        let view = NSImageView::initWithFrame(NSImageView::alloc(self.mtm), NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(pw, ph)));
+        view.setImageScaling(NSImageScaling::ScaleAxesIndependently);
+        b.setContentView(Some(&view));
+        b.makeKeyAndOrderFront(None);
+        #[allow(deprecated)]
+        self.app.activateIgnoringOtherApps(true);
+        self.bar = Some((b, view, ph, Instant::now()));
+        self.bar_prev32.clear();
+    }
+
+    pub fn present_bar(&mut self, ui: &crate::ui::Ui) {
+        if self.bar_prev32 == ui.px {
+            return;
+        }
+        let Some((_, view, ph, _)) = &self.bar else { return };
+        let mut px = Vec::with_capacity(ui.w * ui.h * 4);
+        for &v in &ui.px {
+            px.extend_from_slice(&[(v >> 16) as u8, (v >> 8) as u8, v as u8, 255]);
+        }
+        let pt_w = *ph * ui.w as f64 / ui.h as f64;
+        autoreleasepool(|_| {
+            if let Some(img) = rgba_image(&px, ui.w, ui.h, pt_w, *ph) {
+                view.setImage(Some(&img));
+            }
+        });
+        self.bar_prev32.clear();
+        self.bar_prev32.extend_from_slice(&ui.px);
+    }
+
+    pub fn bar_failed(&self) -> bool {
+        false
+    }
+
+    pub fn close_bar(&mut self) {
+        if let Some((b, _, _, _)) = self.bar.take() {
+            b.orderOut(None);
+        }
+        self.bar_prev32 = Vec::new();
+    }
+
+    /// Top edges of other apps' windows, as platforms for Poko to walk on.
+    pub fn platforms(&mut self) -> Vec<crate::brain::Plat> {
+        let mut rects: Vec<(i32, i32, i32, i32, u32, bool)> =
+            window_list().into_iter().filter(|w| w.2 >= 80 && w.3 >= 40).map(|w| (w.0, w.1, w.2, w.3, w.4, true)).collect();
+        rects.reverse(); // CoreGraphics lists front to back
+        crate::brain::top_edges(&rects)
     }
 
     pub fn present(&mut self, cv: &Canvas) {
@@ -189,41 +648,12 @@ impl Window {
         self.prev.clear();
         self.prev.extend_from_slice(&cv.px);
         let bs = self.win.backingScaleFactor().round().max(1.0) as usize;
-        let ps = bs;
-        let (pw, ph) = (cv.w * ps, cv.h * ps);
-        self.rgba.resize(pw * ph * 4, 0);
-        for y in 0..ph {
-            for x in 0..pw {
-                let c = rgba(cv.px[(y / ps) * cv.w + x / ps]);
-                let i = (y * pw + x) * 4;
-                // premultiplied alpha: transparent pixels must be all zero
-                self.rgba[i..i + 4].copy_from_slice(if c[3] == 0 { &[0, 0, 0, 0] } else { &c });
+        // premultiplied alpha: transparent pixels must be all zero
+        canvas_rgba(cv, bs, &mut self.rgba);
+        autoreleasepool(|_| {
+            if let Some(img) = rgba_image(&self.rgba, cv.w * bs, cv.h * bs, self.w_pt, self.h_pt) {
+                self.view.setImage(Some(&img));
             }
-        }
-        autoreleasepool(|_| unsafe {
-            let Some(rep) = NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
-                NSBitmapImageRep::alloc(),
-                std::ptr::null_mut(),
-                pw as isize,
-                ph as isize,
-                8,
-                4,
-                true,
-                false,
-                NSDeviceRGBColorSpace,
-                (pw * 4) as isize,
-                32,
-            ) else {
-                return;
-            };
-            let dst = rep.bitmapData();
-            if dst.is_null() {
-                return;
-            }
-            std::ptr::copy_nonoverlapping(self.rgba.as_ptr(), dst, self.rgba.len());
-            let img = NSImage::initWithSize(NSImage::alloc(), NSSize::new(self.w_pt, self.h_pt));
-            img.addRepresentation(&rep);
-            self.view.setImage(Some(&img));
         });
     }
 
@@ -274,7 +704,23 @@ impl Window {
         }
     }
 
-    pub fn setup_extras(&mut self, _hotkeys: bool) {}
+    /// Global Ctrl+Option hotkeys (Carbon; needs no accessibility permission).
+    pub fn setup_extras(&mut self, hotkeys: bool) {
+        if !hotkeys {
+            return;
+        }
+        unsafe {
+            let target = GetApplicationEventTarget();
+            let spec = EventTypeSpec { class: fourcc(b"keyb"), kind: 5 }; // kEventHotKeyPressed
+            let mut handler_ref: *mut c_void = std::ptr::null_mut();
+            InstallEventHandler(target, on_hotkey, 1, &spec, std::ptr::null_mut(), &mut handler_ref);
+            for (i, &(code, _)) in HOTKEYS.iter().enumerate() {
+                let mut r: *mut c_void = std::ptr::null_mut();
+                // controlKey | optionKey
+                RegisterEventHotKey(code, 0x1000 | 0x0800, EventHotKeyID { signature: fourcc(b"poko"), id: i as u32 }, target, 0, &mut r);
+            }
+        }
+    }
 
     pub fn needs_repaint(&self) -> bool {
         self.prev.is_empty()
@@ -370,8 +816,9 @@ impl Window {
         self.panel_prev32.extend_from_slice(&ui.px);
     }
 
+    /// The frontmost window of another app: rect + "title - app" (title needs screen-recording permission).
     pub fn active_window(&mut self) -> Option<(i32, i32, i32, i32, String)> {
-        None
+        window_list().into_iter().find(|w| w.2 >= 80 && w.3 >= 40).map(|w| (w.0, w.1, w.2, w.3, w.5))
     }
 
     pub fn tile(&mut self, _wa: (i32, i32, i32, i32)) -> usize {

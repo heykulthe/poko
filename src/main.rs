@@ -6,6 +6,7 @@ mod art;
 mod keys;
 mod menu;
 mod pfp;
+mod supporter;
 mod brain;
 mod cat;
 mod sound;
@@ -56,6 +57,8 @@ pub enum Ev {
     MenuDown { rx: i32, ry: i32 },
     MenuUp { rx: i32, ry: i32 },
     MenuKey(brain::Key),
+    /// a click while the laser game owns the screen (ends it)
+    LaserClick,
 }
 
 /// Only the latest pointer position matters: drop a motion event when the very
@@ -556,6 +559,7 @@ fn main() {
                     menu_result(out, &mut popup, &mut popup_dirty, &mut brain, &mut win, now);
                 }
                 Ev::MenuMotion { .. } | Ev::MenuDown { .. } | Ev::MenuUp { .. } | Ev::MenuKey(_) => {}
+                Ev::LaserClick => brain.stop_games(now),
             }
         }
         // local IPC (poko watch / poko say)
@@ -749,6 +753,8 @@ fn main() {
                 brain.fx.push(fx);
             }
         }
+        // the pointer catch layer: laser game (1) or she stole your cursor (2)
+        win.set_catch(if brain.cursor_stolen() { 2 } else if brain.laser.is_some() { 1 } else { 0 });
         match brain.laser {
             Some((lx, ly)) => {
                 let t = (ticks / 2) % 4;

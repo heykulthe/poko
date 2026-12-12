@@ -348,7 +348,8 @@ impl Brain {
             let t = t.clamp(0.0, 1.0) as f32;
             1.0 - (1.0 - t).powi(3)
         };
-        let wear = self.pose().wear;
+        let pose = self.pose();
+        let (wear, pack) = (pose.wear, pose.pack);
         ui.alpha = 1.0;
         ui.px.fill(0x000000);
         ui.rrect(0.0, 0.0, w, h, 18.0, 0xc9c9cf);
@@ -356,7 +357,7 @@ impl Brain {
         // input row (fades in as the window opens)
         let open = ease((now - bar.opened) / 0.18);
         ui.alpha = open;
-        let face = crate::pfp::poko(self.chat_face(now), (40.0 * ui.s) as usize, wear);
+        let face = crate::pfp::poko(self.chat_face(now), (40.0 * ui.s) as usize, wear, pack);
         ui.image(&face.px, face.size, 13.0, 12.0 - (1.0 - open) * 6.0);
         let size = 21.0;
         let blink = ((now - bar.opened) * 2.0) as i64 % 2 == 0;
@@ -427,7 +428,7 @@ impl Brain {
                     let slide = if poko { -(1.0 - e) * 10.0 } else { (1.0 - e) * 10.0 };
                     let (bx, bg, fg) = if poko { (46.0 + slide, GREY, 0x1d1d1f) } else { (w - 18.0 - bw + slide, BLUE, 0xffffff) };
                     if poko && !next_is_hers {
-                        let pf = crate::pfp::poko(if matches!(it, BarItem::Typing(_)) { self.chat_face(now) } else { crate::pfp::Face::Neutral }, (26.0 * ui.s) as usize, wear);
+                        let pf = crate::pfp::poko(if matches!(it, BarItem::Typing(_)) { self.chat_face(now) } else { crate::pfp::Face::Neutral }, (26.0 * ui.s) as usize, wear, pack);
                         ui.image(&pf.px, pf.size, 14.0, yy + ih - 26.0);
                     }
                     ui.rrect(bx, yy, bw, *ih, 18.0, bg);
@@ -539,6 +540,11 @@ impl Brain {
         }
         if self.agent_busy() && (any(&["stop", "cancel", "abort", "halt"]) && t.split_whitespace().count() <= 3) {
             self.agent_stop();
+            return;
+        }
+        // "stop" / "enough" ends a game (when her agent isn't the one working)
+        if self.playing() && !self.agent_busy() && t.split_whitespace().count() <= 4 && any(&["stop", "enough", "quit", "over", "done", "halt"]) {
+            self.stop_games(now);
             return;
         }
         if t == "undo" || t == "undo that" || t == "undo it" || starts("undo the last") {

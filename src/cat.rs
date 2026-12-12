@@ -10,6 +10,9 @@
 use crate::art::Canvas;
 use std::f32::consts::PI;
 
+#[path = "packs.rs"]
+pub mod packs;
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Eyes { Open, Blink, Happy, Sleep, Angry, Wide, Plead, Heart, LookL, LookR, Squeeze, Up, Half }
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -52,6 +55,8 @@ pub struct Pose {
     pub tilt: f32,
     /// squash & stretch of the body (1 = none, >1 taller)
     pub squash: f32,
+    /// outfit pack (0 = none), see packs.rs
+    pub pack: u8,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -150,6 +155,7 @@ impl Default for Pose {
             dog: false,
             tilt: 0.0,
             squash: 1.0,
+            pack: 0,
         }
     }
 }
@@ -353,6 +359,8 @@ struct Rig {
     dog: bool,
     /// soft inner contour lines (thighs) drawn over the fur
     strokes: Vec<(Vec<P>, f32)>,
+    /// outfit pack being worn (clothing recolours the fur)
+    pack: u8,
 }
 
 impl Rig {
@@ -508,7 +516,7 @@ impl Rig {
 }
 
 fn build(p: &Pose) -> Rig {
-    let mut r = Rig { parts: Vec::new(), head: ((0.0, -29.0), true, 1.0), details: Vec::new(), clip: true, white_legs: false, dog: p.dog, strokes: Vec::new() };
+    let mut r = Rig { parts: Vec::new(), head: ((0.0, -29.0), true, 1.0), details: Vec::new(), clip: true, white_legs: false, dog: p.dog, strokes: Vec::new(), pack: p.pack };
     let s = p.tail_phase.sin() * p.tail_amp;
     let (hdx, hdy) = (p.head_dx, p.head_dy);
     match p.body {
@@ -732,7 +740,11 @@ fn build(p: &Pose) -> Rig {
         }
         r.head.0 .1 += lift;
     }
-    add_wear(&mut r, p.wear);
+    if p.pack == 0 {
+        add_wear(&mut r, p.wear);
+    } else {
+        packs::add(&mut r, p.pack);
+    }
     if p.tilt.abs() > 0.001 {
         let (hc, _, _) = r.head;
         let (cs, sn) = (p.tilt.cos(), p.tilt.sin());
@@ -1249,6 +1261,14 @@ fn draw_raw(cv: &mut Canvas, p: &Pose, cx: i32, ground: i32) -> HeadInfo {
                 tone += 1;
             }
             let (lx, ly) = view.rig(bx0 + i, by0 + j);
+            if rig.pack != 0 && !matches!(part.m, Mat::Solid(..) | Mat::Striped(..) | Mat::Pink) {
+                let (lx, ly) = view.rig(bx0 + i, by0 + j);
+                let paw = part.g != 2 && matches!(part.s, Shape::Ell { .. });
+                if let Some(c) = packs::cloth(rig.pack, g, paw, matches!(part.m, Mat::White), lx, ly, tone as u8) {
+                    col[idx] = c;
+                    continue;
+                }
+            }
             col[idx] = match part.m {
                 Mat::Solid(a, b) => {
                     if tone >= 2 { b } else { a }
@@ -1647,6 +1667,7 @@ fn face_front(cv: &mut Canvas, v: &View, p: &Pose, hx: f32, hy: f32, k: f32) {
             v.fill(cv, &ell(s(-8.0, 3.0), (1.7 * k, 0.9 * k)), b'r');
             v.fill(cv, &ell(s(8.0, 3.0), (1.7 * k, 0.9 * k)), b'r');
         }
+        packs::face_overlay(cv, v, p.pack, &s, k, true);
         return;
     }
     let edx = 6.0 * k;
@@ -1661,6 +1682,7 @@ fn face_front(cv: &mut Canvas, v: &View, p: &Pose, hx: f32, hy: f32, k: f32) {
         let _ = (edx, ey);
         v.line(cv, &[s(-2.6, 0.2), s(2.6, 0.2)], 0.3 * k, b'X');
     }
+    packs::face_overlay(cv, v, p.pack, &s, k, false);
     let r = 0.33 * k;
     if !matches!(p.mouth, Mouth::Hiss | Mouth::Yawn) {
         v.fill(cv, &poly(&[s(-1.3, 3.2), s(1.3, 3.2), s(0.0, 4.6)]), b'p');

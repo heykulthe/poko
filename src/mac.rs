@@ -164,7 +164,9 @@ fn cf_string(d: CFRef, key: CFRef) -> String {
 }
 
 /// On-screen normal windows of other apps, front to back: (x, y, w, h, id, owner - title).
-fn window_list() -> Vec<(i32, i32, i32, i32, u32, String)> {
+/// On-screen app windows. Titles cost a few string conversions per window,
+/// so they're only read when asked for (window tops only need geometry).
+fn window_list_ex(titles: bool) -> Vec<(i32, i32, i32, i32, u32, String)> {
     let mut out = Vec::new();
     unsafe {
         // kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements
@@ -187,14 +189,22 @@ fn window_list() -> Vec<(i32, i32, i32, i32, u32, String)> {
                 continue;
             }
             let id = cf_i64(d, kCGWindowNumber).unwrap_or(0) as u32;
-            let owner = cf_string(d, kCGWindowOwnerName);
-            let name = cf_string(d, kCGWindowName);
-            let title = if name.is_empty() { owner } else { format!("{name} - {owner}") };
+            let title = if titles {
+                let owner = cf_string(d, kCGWindowOwnerName);
+                let name = cf_string(d, kCGWindowName);
+                if name.is_empty() { owner } else { format!("{name} - {owner}") }
+            } else {
+                String::new()
+            };
             out.push((r.x as i32, r.y as i32, r.w as i32, r.h as i32, id, title));
         }
         CFRelease(list);
     }
     out
+}
+
+fn window_list() -> Vec<(i32, i32, i32, i32, u32, String)> {
+    window_list_ex(true)
 }
 
 /// A clear, borderless, floating window holding an image view.
@@ -222,49 +232,105 @@ fn clear_window(mtm: MainThreadMarker, rect: NSRect) -> (Retained<NSWindow>, Ret
     (win, view)
 }
 
-/// RGBA pixels -> an NSImage of the given point size.
-fn rgba_image(px: &[u8], pw: usize, ph: usize, w_pt: f64, h_pt: f64) -> Option<Retained<NSImage>> {
-    unsafe {
-        let rep = NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
-            NSBitmapImageRep::alloc(),
-            std::ptr::null_mut(),
-            pw as isize,
-            ph as isize,
-            8,
-            4,
-            true,
-            false,
-            NSDeviceRGBColorSpace,
-            (pw * 4) as isize,
-            32,
-        )?;
-        let dst = rep.bitmapData();
-        if dst.is_null() {
-            return None;
+/// A bitmap that an NSImageView shows, allocated once per size: frames are
+/// written straight into its pixel memory and the view is marked dirty. (The
+/// old path built a new NSBitmapImageRep + NSImage and copied megabytes every
+/// frame, which made macOS lag.)
+struct Surface {
+    rep: Retained<NSBitmapImageRep>,
+    img: Retained<NSImage>,
+    pw: usize,
+    ph: usize,
+}
+
+impl Surface {
+    fn new(pw: usize, ph: usize, w_pt: f64, h_pt: f64) -> Option<Surface> {
+        unsafe {
+            let rep = NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+                NSBitmapImageRep::alloc(),
+                std::ptr::null_mut(),
+                pw as isize,
+                ph as isize,
+                8,
+                4,
+                true,
+                false,
+                NSDeviceRGBColorSpace,
+                (pw * 4) as isize,
+                32,
+            )?;
+            if rep.bitmapData().is_null() {
+                return None;
+            }
+            let img = NSImage::initWithSize(NSImage::alloc(), NSSize::new(w_pt, h_pt));
+            img.addRepresentation(&rep);
+            // draw straight from our pixels every time (no stale cached copy)
+            img.setCacheMode(objc2_app_kit::NSImageCacheMode::Never);
+            Some(Surface { rep, img, pw, ph })
         }
-        std::ptr::copy_nonoverlapping(px.as_ptr(), dst, px.len().min(pw * ph * 4));
-        let img = NSImage::initWithSize(NSImage::alloc(), NSSize::new(w_pt, h_pt));
-        img.addRepresentation(&rep);
-        Some(img)
+    }
+
+    fn pixels(&mut self) -> &mut [u8] {
+        // SAFETY: the rep owns a pw*ph*4 buffer for as long as it lives (we hold it)
+        unsafe { std::slice::from_raw_parts_mut(self.rep.bitmapData(), self.pw * self.ph * 4) }
     }
 }
 
-/// Palette canvas -> premultiplied RGBA, upscaled `bs` times for Retina.
-fn canvas_rgba(cv: &Canvas, bs: usize, out: &mut Vec<u8>) {
-    let (pw, ph) = (cv.w * bs, cv.h * bs);
-    out.resize(pw * ph * 4, 0);
-    for y in 0..ph {
-        for x in 0..pw {
-            let c = rgba(cv.px[(y / bs) * cv.w + x / bs]);
-            let i = (y * pw + x) * 4;
-            out[i..i + 4].copy_from_slice(if c[3] == 0 { &[0, 0, 0, 0] } else { &c });
+/// The surface for a view at this size (recreated only when the size changes).
+fn surface<'a>(slot: &'a mut Option<Surface>, view: &NSImageView, pw: usize, ph: usize, w_pt: f64, h_pt: f64) -> Option<&'a mut Surface> {
+    if slot.as_ref().map(|s| s.pw != pw || s.ph != ph).unwrap_or(true) {
+        *slot = Surface::new(pw, ph, w_pt, h_pt);
+        if let Some(sf) = slot.as_ref() {
+            view.setImage(Some(&sf.img));
         }
+    }
+    slot.as_mut()
+}
+
+/// Palette canvas -> premultiplied RGBA (transparent = all zero), `bs` times
+/// larger for Retina, through a 256-entry lookup table.
+fn fill_canvas(cv: &Canvas, bs: usize, out: &mut [u8]) {
+    let mut lut = [[0u8; 4]; 256];
+    for (i, e) in lut.iter_mut().enumerate() {
+        let c = rgba(i as u8);
+        *e = if c[3] == 0 { [0; 4] } else { c };
+    }
+    let pw = cv.w * bs;
+    for y in 0..cv.h {
+        let src = &cv.px[y * cv.w..(y + 1) * cv.w];
+        let row0 = y * bs * pw * 4;
+        {
+            let row = &mut out[row0..row0 + pw * 4];
+            for (x, &c) in src.iter().enumerate() {
+                let v = lut[c as usize];
+                for k in 0..bs {
+                    row[(x * bs + k) * 4..(x * bs + k) * 4 + 4].copy_from_slice(&v);
+                }
+            }
+        }
+        for k in 1..bs {
+            out.copy_within(row0..row0 + pw * 4, row0 + k * pw * 4);
+        }
+    }
+}
+
+/// Mark a view for redrawing (NSView's setNeedsDisplay:, not NSControl's).
+fn redraw(view: &NSImageView) {
+    let v: &objc2_app_kit::NSView = view;
+    v.setNeedsDisplay(true);
+}
+
+/// UI pixels (0xRRGGBB) -> opaque RGBA.
+fn fill_ui(ui: &crate::ui::Ui, out: &mut [u8]) {
+    for (o, &v) in out.chunks_exact_mut(4).zip(&ui.px) {
+        o.copy_from_slice(&[(v >> 16) as u8, (v >> 8) as u8, v as u8, 255]);
     }
 }
 
 struct Sprite {
     win: Retained<NSWindow>,
     view: Retained<NSImageView>,
+    surf: Option<Surface>,
     w: usize,
     h: usize,
     prev: Vec<u8>,
@@ -276,6 +342,8 @@ pub struct Window {
     mtm: MainThreadMarker,
     menu_target: Option<Retained<MenuTarget>>,
     hand: bool,
+    catch_mode: u8,
+    catch_win: Option<Retained<NSWindow>>,
     app: Retained<NSApplication>,
     win: Retained<NSWindow>,
     view: Retained<NSImageView>,
@@ -285,7 +353,9 @@ pub struct Window {
     prev: Vec<u8>,
     ignoring: bool,
     pos: (i32, i32),
-    rgba: Vec<u8>,
+    surf: Option<Surface>,
+    panel_surf: Option<Surface>,
+    bar_surf: Option<Surface>,
     overlay: Option<Retained<NSWindow>>,
     panel: Option<(Retained<NSWindow>, Retained<NSImageView>, f64)>,
     panel_prev32: Vec<u32>,
@@ -381,9 +451,24 @@ fn mac_keys(ev: &NSEvent) -> Vec<crate::brain::Key> {
     }
 }
 
+/// Height of the primary screen (for flipping coordinates). Asking AppKit
+/// allocates a screens array, and this runs for every event and frame, so it
+/// is cached and refreshed every couple of seconds (display changes).
 fn primary_height(mtm: MainThreadMarker) -> f64 {
-    let screens = NSScreen::screens(mtm);
-    screens.firstObject().map(|s| s.frame().size.height).unwrap_or(900.0)
+    use std::cell::Cell;
+    thread_local! {
+        static CACHE: Cell<(f64, Option<Instant>)> = const { Cell::new((900.0, None)) };
+    }
+    CACHE.with(|c| {
+        let (h, at) = c.get();
+        if at.map(|t| t.elapsed().as_secs_f32() < 2.0).unwrap_or(false) {
+            return h;
+        }
+        let screens = NSScreen::screens(mtm);
+        let h = screens.firstObject().map(|s| s.frame().size.height).unwrap_or(h);
+        c.set((h, Some(Instant::now())));
+        h
+    })
 }
 
 impl Window {
@@ -430,6 +515,8 @@ impl Window {
         Ok(Window {
             menu_target: None,
             hand: false,
+            catch_mode: 0,
+            catch_win: None,
             mtm,
             app,
             win,
@@ -440,7 +527,9 @@ impl Window {
             prev: Vec::new(),
             ignoring: false,
             pos: (i32::MIN, i32::MIN),
-            rgba: Vec::new(),
+            surf: None,
+            panel_surf: None,
+            bar_surf: None,
             overlay: None,
             panel: None,
             panel_prev32: Vec::new(),
@@ -556,6 +645,7 @@ impl Window {
         if let Some((p, _, _)) = &self.panel {
             if !p.isVisible() && !p.isMiniaturized() {
                 self.panel = None;
+                self.panel_surf = None;
                 self.panel_prev32 = Vec::new();
                 out.push(Ev::PanelClosed);
             }
@@ -635,7 +725,7 @@ impl Window {
             let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(cv.w as f64, cv.h as f64));
             let (win, view) = clear_window(self.mtm, rect);
             win.setIgnoresMouseEvents(!input);
-            self.sprites[k] = Some(Sprite { win, view, w: cv.w, h: cv.h, prev: Vec::new(), pos: (i32::MIN, 0), shown: false });
+            self.sprites[k] = Some(Sprite { win, view, surf: None, w: cv.w, h: cv.h, prev: Vec::new(), pos: (i32::MIN, 0), shown: false });
         }
         let ph = primary_height(self.mtm);
         let bs = self.win.backingScaleFactor().round().max(1.0) as usize;
@@ -648,13 +738,10 @@ impl Window {
         if sp.prev != cv.px {
             sp.prev.clear();
             sp.prev.extend_from_slice(&cv.px);
-            let mut px = Vec::new();
-            canvas_rgba(cv, bs, &mut px);
-            autoreleasepool(|_| {
-                if let Some(img) = rgba_image(&px, cv.w * bs, cv.h * bs, sp.w as f64, sp.h as f64) {
-                    sp.view.setImage(Some(&img));
-                }
-            });
+            if let Some(sf) = surface(&mut sp.surf, &sp.view, cv.w * bs, cv.h * bs, sp.w as f64, sp.h as f64) {
+                fill_canvas(cv, bs, sf.pixels());
+                redraw(&sp.view);
+            }
         }
         if !sp.shown {
             sp.shown = true;
@@ -707,6 +794,7 @@ impl Window {
         #[allow(deprecated)]
         self.app.activateIgnoringOtherApps(true);
         self.bar = Some((b, view, ph, Instant::now()));
+        self.bar_surf = None;
         self.bar_prev32.clear();
     }
 
@@ -729,16 +817,11 @@ impl Window {
             return;
         }
         let Some((_, view, ph, _)) = &self.bar else { return };
-        let mut px = Vec::with_capacity(ui.w * ui.h * 4);
-        for &v in &ui.px {
-            px.extend_from_slice(&[(v >> 16) as u8, (v >> 8) as u8, v as u8, 255]);
-        }
         let pt_w = *ph * ui.w as f64 / ui.h as f64;
-        autoreleasepool(|_| {
-            if let Some(img) = rgba_image(&px, ui.w, ui.h, pt_w, *ph) {
-                view.setImage(Some(&img));
-            }
-        });
+        if let Some(sf) = surface(&mut self.bar_surf, view, ui.w, ui.h, pt_w, *ph) {
+            fill_ui(ui, sf.pixels());
+            redraw(&view);
+        }
         self.bar_prev32.clear();
         self.bar_prev32.extend_from_slice(&ui.px);
     }
@@ -748,6 +831,7 @@ impl Window {
     }
 
     pub fn close_bar(&mut self) {
+        self.bar_surf = None;
         if let Some((b, _, _, _)) = self.bar.take() {
             b.orderOut(None);
         }
@@ -757,7 +841,7 @@ impl Window {
     /// Top edges of other apps' windows, as platforms for Poko to walk on.
     pub fn platforms(&mut self) -> Vec<crate::brain::Plat> {
         let mut rects: Vec<(i32, i32, i32, i32, u32, bool)> =
-            window_list().into_iter().filter(|w| w.2 >= 80 && w.3 >= 40).map(|w| (w.0, w.1, w.2, w.3, w.4, true)).collect();
+            window_list_ex(false).into_iter().filter(|w| w.2 >= 80 && w.3 >= 40).map(|w| (w.0, w.1, w.2, w.3, w.4, true)).collect();
         rects.reverse(); // CoreGraphics lists front to back
         crate::brain::top_edges(&rects)
     }
@@ -769,13 +853,10 @@ impl Window {
         self.prev.clear();
         self.prev.extend_from_slice(&cv.px);
         let bs = self.win.backingScaleFactor().round().max(1.0) as usize;
-        // premultiplied alpha: transparent pixels must be all zero
-        canvas_rgba(cv, bs, &mut self.rgba);
-        autoreleasepool(|_| {
-            if let Some(img) = rgba_image(&self.rgba, cv.w * bs, cv.h * bs, self.w_pt, self.h_pt) {
-                self.view.setImage(Some(&img));
-            }
-        });
+        if let Some(sf) = surface(&mut self.surf, &self.view, cv.w * bs, cv.h * bs, self.w_pt, self.h_pt) {
+            fill_canvas(cv, bs, sf.pixels());
+            redraw(&self.view);
+        }
     }
 
     /// Resize live (new point size).
@@ -894,10 +975,12 @@ impl Window {
         #[allow(deprecated)]
         self.app.activateIgnoringOtherApps(true);
         self.panel = Some((p, view, ph));
+        self.panel_surf = None;
         self.panel_prev32.clear();
     }
 
     pub fn close_panel(&mut self) {
+        self.panel_surf = None;
         if let Some((p, _, _)) = self.panel.take() {
             p.orderOut(None);
         }
@@ -909,37 +992,11 @@ impl Window {
             return;
         }
         let Some((_, view, ph)) = &self.panel else { return };
-        let (pw, phx) = (ui.w, ui.h);
-        let mut rgba_px = Vec::with_capacity(pw * phx * 4);
-        for &v in &ui.px {
-            rgba_px.extend_from_slice(&[(v >> 16) as u8, (v >> 8) as u8, v as u8, 255]);
+        let pt_w = *ph * ui.w as f64 / ui.h as f64;
+        if let Some(sf) = surface(&mut self.panel_surf, view, ui.w, ui.h, pt_w, *ph) {
+            fill_ui(ui, sf.pixels());
+            redraw(&view);
         }
-        let pt_w = *ph * pw as f64 / phx as f64;
-        autoreleasepool(|_| unsafe {
-            let Some(rep) = NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
-                NSBitmapImageRep::alloc(),
-                std::ptr::null_mut(),
-                pw as isize,
-                phx as isize,
-                8,
-                4,
-                true,
-                false,
-                NSDeviceRGBColorSpace,
-                (pw * 4) as isize,
-                32,
-            ) else {
-                return;
-            };
-            let dst = rep.bitmapData();
-            if dst.is_null() {
-                return;
-            }
-            std::ptr::copy_nonoverlapping(rgba_px.as_ptr(), dst, rgba_px.len());
-            let img = NSImage::initWithSize(NSImage::alloc(), NSSize::new(pt_w, *ph));
-            img.addRepresentation(&rep);
-            view.setImage(Some(&img));
-        });
         self.panel_prev32.clear();
         self.panel_prev32.extend_from_slice(&ui.px);
     }
@@ -1017,6 +1074,32 @@ impl Window {
     pub fn menu_sync(&mut self, _levels: &[crate::menu::Level]) {}
 
     pub fn menu_close(&mut self) {}
+
+    /// 0 off, 1 laser (nothing needed: macOS always knows the pointer),
+    /// 2 she stole your cursor: hide it and swallow clicks with a clear
+    /// full-screen window under Poko.
+    pub fn set_catch(&mut self, mode: u8) {
+        if mode == self.catch_mode {
+            return;
+        }
+        if self.catch_mode == 2 {
+            if let Some(w) = self.catch_win.take() {
+                w.orderOut(None);
+            }
+            objc2_app_kit::NSCursor::unhide();
+        }
+        self.catch_mode = mode;
+        if mode == 2 {
+            let frame = NSScreen::mainScreen(self.mtm).map(|s| s.frame()).unwrap_or(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1440.0, 900.0)));
+            let (w, _) = clear_window(self.mtm, frame);
+            unsafe { w.setLevel(2) };
+            w.setIgnoresMouseEvents(false);
+            w.orderFrontRegardless();
+            self.win.orderFrontRegardless();
+            self.catch_win = Some(w);
+            objc2_app_kit::NSCursor::hide();
+        }
+    }
 
     /// Pointing-hand cursor over clickable things (her toy belt).
     pub fn set_hand(&mut self, on: bool) {

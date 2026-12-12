@@ -73,6 +73,8 @@ pub struct Config {
     pub hotkeys: bool,
     /// opens the chat with Poko from anywhere ("alt+space", "super+space", "f12"…)
     pub chat_key: String,
+    /// "support Poko" link (Buy Me a Coffee / PayPal); empty hides the button
+    pub support_url: String,
     pub telemetry: bool,
     pub thought_capture: bool,
 }
@@ -189,6 +191,7 @@ impl Config {
             sabotage: get(&m, "sabotage", true),
             hotkeys: get(&m, "hotkeys", true),
             chat_key: m.get("chat_key").cloned().unwrap_or_else(|| "ctrl+alt+space".into()),
+            support_url: m.get("support_url").cloned().unwrap_or_default(),
             telemetry: get(&m, "telemetry", true),
             thought_capture: get(&m, "thought_capture", false),
             birthday: m.get("birthday").and_then(|b| {
@@ -223,6 +226,14 @@ pub struct State {
     pub treats_total: u32,
     pub first_seen: f64,
     pub wear: String,
+    /// outfit pack key ("" = none)
+    pub pack: String,
+    /// supporter code (unlocks every pack)
+    pub supporter: String,
+    /// things she did for you (agent tasks finished)
+    pub tasks_done: u32,
+    /// games she played
+    pub games_played: u32,
     pub coat: String,
     pub snow: bool,
     pub eye_breaks: Option<bool>,
@@ -276,6 +287,10 @@ impl State {
             treats_total: get(&m, "treats_total", 0),
             first_seen: get(&m, "first_seen", 0.0),
             wear: m.get("wear").cloned().unwrap_or_else(|| "auto".into()),
+            pack: m.get("pack").cloned().unwrap_or_default(),
+            supporter: m.get("supporter").cloned().unwrap_or_default(),
+            tasks_done: get(&m, "tasks_done", 0),
+            games_played: get(&m, "games_played", 0),
             coat: m.get("coat").cloned().unwrap_or_default(),
             snow: get(&m, "snow2", false),
             eye_breaks: m.get("eye_breaks").and_then(|v| v.parse().ok()),
@@ -352,6 +367,7 @@ impl State {
         );
         s += &format!("soul = {}\nlast_fed = {:.0}\nscale = {}\n", self.soul.replace('\n', " "), self.last_fed, self.scale);
         s += &format!("species = {}\nstyle = {}\n", self.species, self.style);
+        s += &format!("pack = {}\nsupporter = {}\ntasks_done = {}\ngames_played = {}\n", self.pack, self.supporter, self.tasks_done, self.games_played);
         s += &format!("activity = {}\nroam = {}\nclip_helper = {}\n", self.activity, self.roam, self.clip_helper);
         if let Some((a, b, c)) = self.brk {
             s += &format!("brk = {a},{b},{c}\n");

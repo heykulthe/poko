@@ -218,6 +218,7 @@ impl Brain {
                 let clean = if clean.is_empty() { "done ✨".to_string() } else { clean };
                 self.powers.last_reply = clean.clone();
                 self.powers.mood = crate::pfp::Face::Happy;
+                self.st.tasks_done += 1;
                 self.chat_push(true, &clean, false);
                 self.powers.bursts = persona::pages(&clean, BUBBLE_W, BUBBLE_LINES);
                 self.powers.shown = 0;

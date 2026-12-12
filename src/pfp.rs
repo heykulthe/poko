@@ -26,8 +26,8 @@ pub struct Pfp {
     pub px: Vec<u32>,
 }
 
-fn pose_for(face: Face, wear: cat::Wear, dog: bool) -> Pose {
-    let mut p = Pose { body: Body::Sit, facing: 1, wear, dog, ..Pose::default() };
+fn pose_for(face: Face, wear: cat::Wear, pack: u8, dog: bool) -> Pose {
+    let mut p = Pose { body: Body::Sit, facing: 1, wear, pack, dog, ..Pose::default() };
     let (e, m, ears, tilt) = match face {
         Face::Neutral => (Eyes::Open, Mouth::Small, Ears::Up, 0.0),
         Face::Happy => (Eyes::Happy, Mouth::Smile, Ears::Up, 0.0),
@@ -46,7 +46,7 @@ fn pose_for(face: Face, wear: cat::Wear, dog: bool) -> Pose {
     p
 }
 
-type Key = (Face, usize, u8, u32, bool, bool, String);
+type Key = (Face, usize, u8, u32, bool, bool, String, u8);
 
 fn cache() -> &'static Mutex<HashMap<Key, Pfp>> {
     static C: OnceLock<Mutex<HashMap<Key, Pfp>>> = OnceLock::new();
@@ -54,13 +54,13 @@ fn cache() -> &'static Mutex<HashMap<Key, Pfp>> {
 }
 
 /// Poko's face at `size` px, for her current look (`wear` = her outfit).
-pub fn poko(face: Face, size: usize, wear: cat::Wear) -> Pfp {
+pub fn poko(face: Face, size: usize, wear: cat::Wear, pack: u8) -> Pfp {
     let size = size.clamp(8, 1024);
-    let key: Key = (face, size, art::coat(), art::custom_key(), art::is_dog(), art::is_comic(), wear.key().to_string());
+    let key: Key = (face, size, art::coat(), art::custom_key(), art::is_dog(), art::is_comic(), wear.key().to_string(), pack);
     if let Some(p) = cache().lock().unwrap().get(&key) {
         return p.clone();
     }
-    let pfp = render(face, size, wear);
+    let pfp = render(face, size, wear, pack);
     let mut c = cache().lock().unwrap();
     if c.len() > 64 {
         c.clear();
@@ -69,9 +69,9 @@ pub fn poko(face: Face, size: usize, wear: cat::Wear) -> Pfp {
     pfp
 }
 
-fn render(face: Face, size: usize, wear: cat::Wear) -> Pfp {
+fn render(face: Face, size: usize, wear: cat::Wear, pack: u8) -> Pfp {
     // render big enough to supersample 2x, then box-filter down
-    let pose = pose_for(face, wear, art::is_dog());
+    let pose = pose_for(face, wear, pack, art::is_dog());
     let (lw, lh, cx, ground) = (80usize, 90usize, 40i32, 86i32);
     // first pass at d=1 just to find where the head lands
     let mut probe = Canvas::new(lw, lh, 1);
@@ -145,12 +145,12 @@ pub fn png(p: &Pfp) -> Vec<u8> {
 }
 
 /// A PNG of her face in the cache folder (for notify-send -i); path if written.
-pub fn icon_file(face: Face, size: usize, wear: cat::Wear) -> Option<std::path::PathBuf> {
+pub fn icon_file(face: Face, size: usize, wear: cat::Wear, pack: u8) -> Option<std::path::PathBuf> {
     let dir = crate::store::cache_dir();
     let _ = std::fs::create_dir_all(&dir);
-    let f = dir.join(format!("pfp-{face:?}-{size}-{}-{}.png", art::coat(), if art::is_dog() { "dog" } else { "cat" }).to_lowercase());
+    let f = dir.join(format!("pfp-{face:?}-{size}-{}-{}-{pack}.png", art::coat(), if art::is_dog() { "dog" } else { "cat" }).to_lowercase());
     if !f.exists() {
-        std::fs::write(&f, png(&poko(face, size, wear))).ok()?;
+        std::fs::write(&f, png(&poko(face, size, wear, pack))).ok()?;
     }
     Some(f)
 }
@@ -160,8 +160,8 @@ mod tests {
     use super::*;
     #[test]
     fn faces_render_round_and_differ() {
-        let a = poko(Face::Happy, 64, cat::Wear::None);
-        let b = poko(Face::Sad, 64, cat::Wear::None);
+        let a = poko(Face::Happy, 64, cat::Wear::None, 0);
+        let b = poko(Face::Sad, 64, cat::Wear::None, 0);
         assert_eq!(a.px.len(), 64 * 64);
         assert_eq!(a.px[0] >> 24, 0, "corners are transparent");
         assert_eq!(a.px[32 * 64 + 32] >> 24, 255, "centre is opaque");
@@ -172,7 +172,7 @@ mod tests {
             let s = 128;
             let mut rgba = vec![255u8; s * faces.len() * s * 4];
             for (i, f) in faces.iter().enumerate() {
-                let p = poko(*f, s, cat::Wear::None);
+                let p = poko(*f, s, cat::Wear::None, 0);
                 for y in 0..s {
                     for x in 0..s {
                         let v = p.px[y * s + x];

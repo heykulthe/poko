@@ -68,6 +68,11 @@ pub fn rgba(c: u8) -> [u8; 4] {
     if let Some(v) = ramp(c) {
         return v;
     }
+    if c >= 0xB0 || (0x01..=0x20).contains(&c) {
+        if let Some(v) = crate::cat::packs::color(c) {
+            return [(v >> 16) as u8, (v >> 8) as u8, v as u8, 255];
+        }
+    }
     let coat = COAT.load(Ordering::Relaxed);
     let hex = |v: u32| [(v >> 16) as u8, (v >> 8) as u8, v as u8, 255];
     match c {

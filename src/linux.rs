@@ -57,6 +57,10 @@ pub struct Window {
     dirty_rows: Vec<bool>,
     /// the chat shortcut: (keycode, modifier mask)
     chat_key: Option<(u8, u16)>,
+    /// invisible full-screen input layer while the laser game runs on Wayland
+    catcher: Option<u32>,
+    catch_mode: u8,
+    blank: u32,
     /// pixels sent to X so far (profiling)
     pub uploaded: u64,
     pub presents: u64,
@@ -154,6 +158,9 @@ impl Window {
             menu_wins: Vec::new(),
             dirty_rows: Vec::new(),
             chat_key: None,
+            catcher: None,
+            catch_mode: 0,
+            blank: 0,
             uploaded: 0,
             presents: 0,
             exposes: 0,
@@ -240,6 +247,19 @@ impl Window {
 
             let sprite = |w: u32| self.sprites[1].as_ref().map(|s| s.id) == Some(w);
             let menu_open = !self.menu_wins.is_empty();
+            if let Event::ButtonPress(e) = &ev {
+                if Some(e.event) == self.catcher {
+                    if self.catch_mode == 1 {
+                        out.push(Ev::LaserClick);
+                    }
+                    continue;
+                }
+            }
+            if let Event::MotionNotify(e) = &ev {
+                if Some(e.event) == self.catcher {
+                    continue; // (the pointer position is read directly)
+                }
+            }
             // the chat shortcut wins everywhere (it also closes an open chat)
             if let Event::KeyPress(e) = &ev {
                 let ignore = u16::from(ModMask::LOCK | ModMask::M2);
@@ -555,6 +575,89 @@ impl Window {
         if self.buf.capacity() > 1 << 20 {
             self.buf = Vec::new();
         }
+    }
+
+    /// The pointer "catch" layer: 0 = off; 1 = laser game (Wayland: keeps the
+    /// pointer visible to XWayland everywhere, a click ends the game); 2 = she
+    /// stole your cursor (it's hidden and clicks only reach her).
+    ///
+    /// XWayland only learns where the pointer is while it's over an X11
+    /// window, and a shaped window's input is clipped to its visible shape, so
+    /// the layer is a genuinely transparent 32-bit (ARGB) window over the
+    /// whole screen. On plain X11 a pointer grab does the job instead.
+    pub fn set_catch(&mut self, mode: u8) {
+        if mode == self.catch_mode {
+            return;
+        }
+        let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+        // tear down the old state
+        if let Some(id) = self.catcher.take() {
+            let _ = self.conn.destroy_window(id);
+        }
+        if self.catch_mode == 2 && !wayland {
+            let _ = self.conn.ungrab_pointer(x11rb::CURRENT_TIME);
+        }
+        self.catch_mode = mode;
+        if mode == 0 || (mode == 1 && !wayland) {
+            let _ = self.conn.flush();
+            return;
+        }
+        let blank = if mode == 2 { self.blank_cursor() } else { x11rb::NONE };
+        if !wayland {
+            // X11: the global pointer is readable; grab it so clicks only reach Poko
+            let ev = EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION;
+            let _ = self.conn.grab_pointer(true, self.win, ev, GrabMode::ASYNC, GrabMode::ASYNC, x11rb::NONE, blank, x11rb::CURRENT_TIME);
+            let _ = self.conn.flush();
+            return;
+        }
+        let Some(visual) = self.screen.allowed_depths.iter().filter(|d| d.depth == 32).flat_map(|d| d.visuals.iter()).find(|v| v.class == VisualClass::TRUE_COLOR).map(|v| v.visual_id) else {
+            return;
+        };
+        let (Ok(id), Ok(cmap)) = (self.conn.generate_id(), self.conn.generate_id()) else { return };
+        let _ = self.conn.create_colormap(ColormapAlloc::NONE, cmap, self.root, visual);
+        let (w, h) = (self.screen_wh.0 as u16, self.screen_wh.1 as u16);
+        let _ = self.conn.create_window(
+            32,
+            id,
+            self.root,
+            0,
+            0,
+            w,
+            h,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            visual,
+            &CreateWindowAux::new()
+                .override_redirect(1)
+                .background_pixel(0)
+                .border_pixel(0)
+                .colormap(cmap)
+                .cursor(blank)
+                .event_mask(EventMask::POINTER_MOTION | EventMask::BUTTON_PRESS),
+        );
+        let _ = self.conn.change_property8(PropMode::REPLACE, id, AtomEnum::WM_NAME, AtomEnum::STRING, b"Poko catch");
+        let _ = self.conn.map_window(id);
+        // Poko (and her toys) stay above it, so clicking her still works
+        let _ = self.conn.configure_window(id, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
+        let _ = self.conn.configure_window(self.win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
+        for sp in self.sprites.iter().flatten() {
+            let _ = self.conn.configure_window(sp.id, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
+        }
+        let _ = self.conn.free_colormap(cmap);
+        self.catcher = Some(id);
+        let _ = self.conn.flush();
+    }
+
+    fn blank_cursor(&mut self) -> u32 {
+        if self.blank != 0 {
+            return self.blank;
+        }
+        let (Ok(pm), Ok(cur)) = (self.conn.generate_id(), self.conn.generate_id()) else { return x11rb::NONE };
+        let _ = self.conn.create_pixmap(1, pm, self.root, 1, 1);
+        let _ = self.conn.create_cursor(cur, pm, pm, 0, 0, 0, 0, 0, 0, 0, 0);
+        let _ = self.conn.free_pixmap(pm);
+        self.blank = cur;
+        cur
     }
 
     /// Pointing-hand cursor over clickable things (her toy belt).

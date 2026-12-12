@@ -10,6 +10,7 @@ fontdue = { version = "0.9", default-features = false, features = ["std"] }
 serde_json = "1"
 hmac = "0.12"
 sha2 = "0.10"
+ed25519-dalek = "2"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

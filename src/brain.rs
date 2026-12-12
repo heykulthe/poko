@@ -27,6 +27,8 @@ mod talk;
 pub(crate) mod powers;
 #[path = "plan.rs"]
 mod plan;
+#[path = "wardrobe.rs"]
+mod wardrobe;
 pub use talk::{Key, BAR_H};
 use talk::{Bar, BubbleAct};
 
@@ -221,6 +223,13 @@ enum Act {
     AiScreenOk,
     AiTest,
     AiOpenFile,
+    StopGame,
+    ChaseCursor,
+    Snatch,
+    /// wear an outfit pack (0 = none)
+    WearPack(u8),
+    SupporterPaste,
+    Support,
 }
 
 /// Longer activities: games, routines and little adventures.
@@ -248,6 +257,10 @@ enum Fun {
     Kidnap { until: f64, last: (i32, i32) },
     Gremlin { x: f32, hp: i32, until: f64 },
     Kick { x: f32 },
+    /// she chases your cursor around the screen (a game)
+    CursorChase { until: f64, caught: u32 },
+    /// she snatches your cursor and runs off with it (breaks); stage 0 = hunting, 1 = carrying
+    Snatch { stage: u8, t0: f64, until: f64, dir: i32 },
 }
 
 pub struct Rng(u64);
@@ -865,6 +878,51 @@ impl Brain {
         !matches!(self.fun, Fun::None)
     }
 
+    /// A game or toy is going on (something "Stop playing" would end).
+    pub(super) fn playing(&self) -> bool {
+        (self.busy() && !matches!(self.fun, Fun::Breathe { .. } | Fun::Routine { .. } | Fun::EyeGym { .. } | Fun::EyeRule { .. } | Fun::Rift { .. } | Fun::Slash { .. } | Fun::Kidnap { .. }))
+            || self.ball.is_some()
+            || self.yarn
+            || self.toy_until > self.now
+    }
+
+    /// She's carrying your cursor (the platform hides it and blocks clicks).
+    pub fn cursor_stolen(&self) -> bool {
+        matches!(self.fun, Fun::Snatch { stage: 1, .. })
+    }
+
+    /// Start the snatch (break escalation; also menu ▸ Play).
+    pub(super) fn snatch_cursor(&mut self, now: f64) {
+        if self.pointer.is_none() || self.drag.is_some() {
+            return;
+        }
+        if self.busy() {
+            self.end_fun();
+        }
+        self.fun = Fun::Snatch { stage: 0, t0: now, until: now + 30.0, dir: 1 };
+        self.say_one(&["...*EYES YOUR\nCURSOR*", "*WIGGLES BUTT*", "I WANT THAT."], 2.5);
+        self.set_mode(Mode::Play, 1.0);
+    }
+
+    /// End whatever game is on (menu ▸ Stop playing, "stop", a laser click).
+    pub fn stop_games(&mut self, now: f64) {
+        if !self.playing() {
+            return;
+        }
+        self.end_fun();
+        self.ball = None;
+        self.laser = None;
+        self.yarn = false;
+        self.toy_until = 0.0;
+        self.nav = None;
+        self.walk_to = None;
+        { self.planner.after_play(); self.st.games_played += 1; }
+        self.set_mode(Mode::Idle, 0.0);
+        self.say_one(&["OK OK…\nGAME OVER ♥", "*STOPS*\nFINE. ♥", "AWW. OKAY"], 2.5);
+        self.next_idle = self.t + (FPS * 4) as u64;
+        let _ = now;
+    }
+
     fn interruptible(&self) -> bool {
         matches!(self.mode, Mode::Idle | Mode::Groom | Mode::Yawn | Mode::Look | Mode::Sleep | Mode::Grumpy | Mode::Walk | Mode::Knead)
             && self.drag.is_none()
@@ -1015,8 +1073,9 @@ impl Brain {
         let mins = self.worked_min(now);
         match stage {
             0 => {
-                if self.rng.chance(0.35) {
+                if self.rng.chance(0.35) && !self.on_window() {
                     // drop below the bezel: only ears & eyes peek over the edge
+                    // (only at the screen bottom: on a window top it looked chopped off)
                     self.say("...", 2.0);
                     self.set_mode(Mode::Peek, 6.0);
                     self.next_attn = now + 18.0;
@@ -1036,6 +1095,12 @@ impl Brain {
                 self.next_attn = now + 20.0;
             }
             1 => {
+                // snatch your cursor and run off with it (you get it back by catching her)
+                if self.rng.chance(0.45) && !matches!(self.fun, Fun::Snatch { .. }) {
+                    self.snatch_cursor(now);
+                    self.next_attn = now + 40.0;
+                    return;
+                }
                 // hop onto the focused window's title bar and paw at it (X11), else patrol
                 if let Some((ax, ay, aw, _)) = self.active_win {
                     let p = self.plat_below(ax + aw / 2, ay);
@@ -1613,7 +1678,7 @@ THANK YOU ♥".into(), 3.0));
                 self.gain(5.0);
                 self.say("THAT WAS FUN!\n♥ ♥", 3.0);
                 self.set_mode(Mode::Happy, 2.0);
-                self.planner.after_play();
+                { self.planner.after_play(); self.st.games_played += 1; }
             }
             Mode::Sleep => {
                 self.planner.after_wake(self.now);
@@ -1990,12 +2055,71 @@ THANK YOU ♥".into(), 3.0));
                     self.gain(6.0 + n as f32 * 0.5);
                     let line = if n > 0 { format!("*PANTS* CAUGHT\nIT {n} TIMES! ★") } else { "*PANTS* THE DOT\nESCAPED AGAIN".to_string() };
                     self.say(&line, 4.0);
-                    self.planner.after_play();
+                    { self.planner.after_play(); self.st.games_played += 1; }
                     self.nav = None;
                     self.walk_to = None;
                     self.set_mode(Mode::Happy, 2.0);
                 } else if let Some((lx, ly)) = self.pointer {
                     self.chase(lx as f32, ly as f32, 10);
+                }
+            }
+            Fun::CursorChase { until, caught } => {
+                if now >= *until {
+                    keep = false;
+                    let n = *caught;
+                    self.say(&if n > 0 { format!("*PANTS* GOT YOUR\nCURSOR {n} TIMES ★") } else { "*PANTS* TOO FAST\nFOR ME".into() }, 3.5);
+                    self.set_mode(Mode::Happy, 2.0);
+                    { self.planner.after_play(); self.st.games_played += 1; }
+                } else if let Some((px, py)) = self.pointer {
+                    let (fx, fy) = self.feet();
+                    if (px - fx).abs() < 24 * s && (py - (fy - 20 * s)).abs() < 60 * s && self.t >= self.next_pounce {
+                        *caught += 1;
+                        self.next_pounce = self.t + (FPS * 2) as u64;
+                        self.say_one(&["GOT IT!", "*POUNCE*", "MINE!!"], 1.2);
+                        self.emit(PK::Star, cx, (GROUND - 20) as f32);
+                        self.sound(Snd::Squeak);
+                    }
+                    self.chase(px as f32, py as f32, 12);
+                }
+            }
+            Fun::Snatch { stage, t0, until, dir } => {
+                let (fx, fy) = self.feet();
+                if *stage == 0 {
+                    match self.pointer {
+                        Some((px, py)) => {
+                            let close = (px - fx).abs() < 30 * s && (py - (fy - 20 * s)).abs() < 110 * s;
+                            if close || now - *t0 > 9.0 {
+                                // got it: off she goes, the cursor in her mouth
+                                *stage = 1;
+                                *until = now + self.rng.range(15.0, 22.0) as f64;
+                                *dir = if fx > self.wa.0 + self.wa.2 / 2 { -1 } else { 1 };
+                                self.nav = None;
+                                self.say_one(&["*SNATCH!*\nBREAK TIME ♥", "*YOINK*\nCATCH ME!", "MINE NOW.\nTAKE A BREAK"], 3.0);
+                                self.emit(PK::Bang, cx + 8.0, self.head_top());
+                                self.sound(Snd::Excited);
+                            } else {
+                                self.chase(px as f32, py as f32, 10);
+                            }
+                        }
+                        None => keep = false,
+                    }
+                } else if now >= *until {
+                    keep = false;
+                    self.say_one(&["FINE. HERE.\n*DROPS IT*", "*SPITS IT OUT*\nBREAK THO?"], 3.0);
+                    self.set_mode(Mode::Idle, 0.0);
+                    self.nav = None;
+                } else {
+                    // zoom around with it, turning at the screen edges
+                    let (lo, hi) = self.x_range();
+                    let tx = if *dir > 0 { hi } else { lo };
+                    if (fx - tx).abs() < 40 * s {
+                        *dir = -*dir;
+                        self.say_one(&["NYA NYA ♥", "CAN'T CATCH ME", "*TAIL SWISH*"], 1.5);
+                    }
+                    let fl = self.floor();
+                    if self.nav.map(|n| (n.x - tx).abs() > 10).unwrap_or(true) {
+                        self.nav = Some(Nav { x: tx, plat: fl, speed: 9, why: Why::Chase });
+                    }
                 }
             }
             Fun::Ball { until, alone, .. } => {
@@ -2010,7 +2134,7 @@ THANK YOU ♥".into(), 3.0));
                     self.st.energy = (self.st.energy - 5.0).max(0.0);
                     self.gain(4.0);
                     self.say(if alone { "*PUTS BALL\nAWAY* ♥" } else { "BEST GAME\nEVER ♥ *PANTS*" }, 3.0);
-                    self.planner.after_play();
+                    { self.planner.after_play(); self.st.games_played += 1; }
                     self.set_mode(Mode::Happy, 2.0);
                 } else if let Some(b) = self.ball {
                     if held {
@@ -2255,7 +2379,7 @@ THANK YOU ♥".into(), 3.0));
                     self.st.energy = (self.st.energy - 10.0).max(0.0);
                     self.say("WHEEE! ♥\n*FLOP*", 3.0);
                     self.set_mode(Mode::BellyUp, 5.0);
-                    self.planner.after_play();
+                    { self.planner.after_play(); self.st.games_played += 1; }
                     self.walk_to = None;
                 } else {
                     let cur = self.cur_plat();
@@ -2566,6 +2690,9 @@ THANK YOU ♥".into(), 3.0));
             ("do", _) => {
                 let a = match b {
                     "laser" => Act::Laser,
+                    "chase" => Act::ChaseCursor,
+                    "snatch" => Act::Snatch,
+                    "stop" => Act::StopGame,
                     "feather" => Act::Feather,
                     "fish" => Act::Fish,
                     "hide" => Act::Hide,
@@ -2783,6 +2910,17 @@ THANK YOU ♥".into(), 3.0));
                 self.bubble_click(now);
                 return;
             }
+        }
+        // catching her gets your cursor back (and the break starts)
+        if btn == 1 && on_cat && self.cursor_stolen() {
+            self.end_fun();
+            self.nav = None;
+            self.say("OK OK! HERE ♥\nNOW STRETCH.", 3.5);
+            self.set_mode(Mode::Happy, 2.0);
+            if self.attn_since.is_some() {
+                self.start_break(now);
+            }
+            return;
         }
         // clicking her while she waits for a ✔ means ✖
         if btn == 1 && on_cat && self.powers.confirm.is_some() {
@@ -3224,6 +3362,10 @@ THANK YOU ♥".into(), 3.0));
             format!("{}:{:02}", s / 60, s % 60)
         };
         let mut v: Vec<MenuItem> = Vec::new();
+        if self.playing() {
+            v.push(it("Stop playing", Act::StopGame));
+            v.push(MenuItem::sep());
+        }
         if let Some((pid, name, _)) = self.rogue.clone() {
             v.push(it(&format!("Pounce on {}", short(&name, 16)), Act::KillPid(pid)).hint(format!("pid {pid}")));
             v.push(it("Let it live", Act::IgnorePid(pid)));
@@ -3273,6 +3415,8 @@ THANK YOU ♥".into(), 3.0));
                 it("Cardboard box", Act::Box),
                 it("Catnip", Act::Catnip),
                 it("Go explore", Act::Explore),
+                it("Chase my cursor", Act::ChaseCursor),
+                it("Steal my cursor", Act::Snatch),
             ],
         ));
         v.push(MenuItem::sub(
@@ -3306,6 +3450,9 @@ THANK YOU ♥".into(), 3.0));
                 wear.push(MenuItem::disabled("???").hint(format!("level {need}")));
             }
         }
+        let packs = self.pack_menu(&mut it);
+        wear.insert(0, MenuItem::sub("Outfit packs", packs));
+        wear.insert(1, MenuItem::sep());
         v.push(MenuItem::sub("Wear", wear));
         let focus = self.focus_until.is_some() || self.pomo;
         v.push(MenuItem::sub(
@@ -3445,6 +3592,25 @@ THANK YOU ♥".into(), 3.0));
             Act::AiScreenOk => self.ai_screen_ok(),
             Act::AiTest => self.ask_shown("(test)", "Say hi in at most 8 words, in your voice, and tell me which model you are.", Vec::new(), now),
             Act::AiOpenFile => self.ai_open_file(),
+            Act::StopGame => self.stop_games(now),
+            Act::ChaseCursor => {
+                if self.busy() {
+                    self.end_fun();
+                }
+                self.fun = Fun::CursorChase { until: now + 40.0, caught: 0 };
+                self.follow = false;
+                self.say("YOUR CURSOR IS\nMY PREY. RUN.", 3.0);
+                self.set_mode(Mode::Play, 1.5);
+                self.sound(Snd::Excited);
+            }
+            Act::Snatch => self.snatch_cursor(now),
+            Act::WearPack(i) => self.wear_pack(i),
+            Act::SupporterPaste => self.supporter_paste(),
+            Act::Support => {
+                if !self.cfg.support_url.is_empty() {
+                    crate::utils::open_path(std::path::Path::new(&self.cfg.support_url));
+                }
+            }
             Act::Break => self.start_break(now),
             Act::EndBreak => self.end_break(now, true),
             Act::Snooze => self.snooze(now),
@@ -4463,6 +4629,7 @@ THANK YOU ♥".into(), 3.0));
         }
         p.chonk = self.st.weight;
         p.wear = self.wear_now();
+        p.pack = self.pack_now();
         p.dog = self.is_dog();
         if p.dog {
             if p.body == Body::Arch {
@@ -4484,8 +4651,8 @@ THANK YOU ♥".into(), 3.0));
         let cx = CAT_CX as f32;
         match &self.fun {
             Fun::None => {}
-            Fun::Laser { .. } | Fun::Zoomies { .. } | Fun::Ball { .. } => {
-                let running = matches!(self.fun, Fun::Zoomies { .. });
+            Fun::Laser { .. } | Fun::Zoomies { .. } | Fun::Ball { .. } | Fun::CursorChase { .. } | Fun::Snatch { .. } => {
+                let running = matches!(self.fun, Fun::Zoomies { .. } | Fun::Snatch { stage: 1, .. });
                 if running {
                     p.body = Body::Stand;
                     p.walk = Some(tf * 2.2);
@@ -4493,6 +4660,7 @@ THANK YOU ♥".into(), 3.0));
                     p.tail_phase = tf * 0.9;
                     p.facing = match self.fun {
                         Fun::Zoomies { dir, .. } => dir,
+                        Fun::Snatch { dir, .. } => dir,
                         _ => 1,
                     };
                     p.dy = if (t / 2) % 2 == 0 { 0 } else { -2 };
@@ -4832,6 +5000,15 @@ THANK YOU ♥".into(), 3.0));
         let p = self.pose();
         let head = cat::draw(cv, &p, CAT_CX, g);
         self.head_y.set(head.top);
+        if self.cursor_stolen() {
+            // your cursor, in her mouth
+            const ARROW: &[&str] = &[
+                "w.......", "ww......", "www.....", "wwww....", "wwwww...", "wwwwww..", "wwwwwww.", "wwwwwwww", "wwwww...", "ww.www..", "w...www.", ".....ww.",
+            ];
+            // held just in front of her mouth, tip first
+            let x = head.x + if head.mirror { -20 } else { 12 };
+            cat::stamp(cv, ARROW, x, head.y + 1, head.mirror);
+        }
         if art::is_comic() {
             self.cartoon_fx(cv, &p, &head);
         }
@@ -5171,6 +5348,10 @@ THANK YOU ♥".into(), 3.0));
             treats_total: 0,
             first_seen: 1.0,
             wear: "none".into(),
+            pack: String::new(),
+            supporter: String::new(),
+            tasks_done: 0,
+            games_played: 0,
             coat: String::new(),
             snow: false,
             eye_breaks: None,
@@ -5566,6 +5747,7 @@ impl Config {
             sabotage: true,
             hotkeys: false,
             chat_key: "ctrl+alt+space".into(),
+            support_url: String::new(),
             telemetry: false,
             thought_capture: false,
         }

@@ -853,8 +853,9 @@ fn add_wear(r: &mut Rig, w: Wear) {
 
 // ------------------------------------------------------------------ shading
 
-fn material(m: Mat, x: f32, y: f32, t: f32, dog: bool) -> (bool, bool, bool) {
-    // (white, pink, stripe)
+/// (white, pink, stripe) for a fur pixel. `stripes = false` skips the realistic
+/// tabby maths (comic style draws its own); `sin_y` = sin(0.45 y), per row.
+fn material(m: Mat, x: f32, y: f32, t: f32, dog: bool, stripes: bool, sin_y: f32) -> (bool, bool, bool) {
     if dog {
         return match m {
             Mat::White => (true, false, false),
@@ -878,6 +879,7 @@ fn material(m: Mat, x: f32, y: f32, t: f32, dog: bool) -> (bool, bool, bool) {
         Mat::White => (true, false, false),
         Mat::Pink => (false, true, false),
         Mat::Solid(..) | Mat::Striped(..) => (false, false, false),
+        Mat::Head { .. } if !stripes => (false, false, false),
         Mat::Head { c, side } => {
             let (dx, dy) = (x - c.0, y - c.1);
             let o = if side { (c.0 + 4.0, c.1 + 3.0) } else { (c.0, c.1 + 3.0) };
@@ -890,12 +892,12 @@ fn material(m: Mat, x: f32, y: f32, t: f32, dog: bool) -> (bool, bool, bool) {
         Mat::Body { c, r } => {
             let belly = y > c.1 + r.1 * 0.55;
             let u = x - c.0;
-            let band = y < c.1 + r.1 * 0.4 && (u * 0.8 + 1.8 * (y * 0.45).sin()).rem_euclid(5.0) < 1.9;
+            let band = stripes && y < c.1 + r.1 * 0.4 && (u * 0.8 + 1.8 * sin_y).rem_euclid(5.0) < 1.9;
             (belly, false, band)
         }
         Mat::Chest { c } => {
             let white = x > c.0 - 1.5 || y > c.1 + 2.0;
-            let band = (x * 0.8 + 1.8 * (y * 0.45).sin()).rem_euclid(5.0) < 1.9;
+            let band = stripes && (x * 0.8 + 1.8 * sin_y).rem_euclid(5.0) < 1.9;
             (white, false, band)
         }
         Mat::Leg => (t > 0.42, false, t < 0.4 && (t * 6.0).rem_euclid(1.0) < 0.3),
@@ -904,7 +906,8 @@ fn material(m: Mat, x: f32, y: f32, t: f32, dog: bool) -> (bool, bool, bool) {
 }
 
 /// In comic style the tabby pattern is just a few bold ink-like stripes.
-fn comic_stripe(m: Mat, x: f32, y: f32, t: f32) -> bool {
+/// `sin_y` = sin(0.4 y), per row.
+fn comic_stripe(m: Mat, x: f32, y: f32, t: f32, sin_y: f32) -> bool {
     match m {
         Mat::Head { c, side } => {
             let (dx, dy) = (x - c.0, y - c.1);
@@ -917,7 +920,7 @@ fn comic_stripe(m: Mat, x: f32, y: f32, t: f32) -> bool {
         }
         Mat::Body { c, r } => {
             let u = x - c.0;
-            y < c.1 - r.1 * 0.15 && (u * 0.75 + 1.2 * (y * 0.4).sin()).rem_euclid(6.5) < 1.1
+            y < c.1 - r.1 * 0.15 && (u * 0.75 + 1.2 * sin_y).rem_euclid(6.5) < 1.1
         }
         Mat::Chest { .. } => false,
         Mat::Leg => t < 0.35 && (t * 4.0).rem_euclid(1.0) < 0.25,
@@ -976,9 +979,141 @@ impl View {
     }
 }
 
+
+/// The rig's pixel buffer on the canvas (all in real pixels).
+struct Area {
+    bx0: i32,
+    by0: i32,
+    bw: usize,
+    bh: usize,
+    /// rig-space y below which parts are cut off (curled up / loaf)
+    clip: Option<f32>,
+}
+
+/// Rasterise one part into the ownership buffer: `own = k`, `tpar = t` for
+/// every pixel centre inside the shape (later parts paint over earlier ones).
+/// Fast paths: ellipses fill exact row spans (no per-pixel test); tubes stamp
+/// each segment over its own small box, keeping the lowest segment's t.
+fn fill_part(sh: &Shape, k: u8, view: &View, a: &Area, own: &mut [u8], tpar: &mut [f32]) {
+    let (x0, y0, x1, y1) = view.px_box(sh.bbox());
+    let (px0, px1) = (x0.max(a.bx0), x1.min(a.bx0 + a.bw as i32 - 1));
+    let (py0, py1) = (y0.max(a.by0), y1.min(a.by0 + a.bh as i32 - 1));
+    if px0 > px1 || py0 > py1 {
+        return;
+    }
+    let d = view.d as f32;
+    let ry_of = |y: i32| (y as f32 + 0.5) / d - 0.5 - view.oy as f32;
+    let clipped = |ry: f32| a.clip.map(|c| ry > c).unwrap_or(false);
+    let at = |x: i32, y: i32| (y - a.by0) as usize * a.bw + (x - a.bx0) as usize;
+    match sh {
+        Shape::Ell { c, r, rot } => {
+            // (u/a)^2 + (v/b)^2 <= 1 with u, v rotated: per row a quadratic in dx
+            let (cs, sn) = (rot.cos(), rot.sin());
+            let (ia, ib) = (1.0 / (r.0 * r.0), 1.0 / (r.1 * r.1));
+            let qa = cs * cs * ia + sn * sn * ib;
+            for y in py0..=py1 {
+                let ry = ry_of(y);
+                if clipped(ry) {
+                    continue;
+                }
+                let dy = ry - c.1;
+                let qb = 2.0 * dy * cs * sn * (ia - ib);
+                let qc = dy * dy * (sn * sn * ia + cs * cs * ib) - 1.0;
+                let disc = qb * qb - 4.0 * qa * qc;
+                if disc < 0.0 {
+                    continue;
+                }
+                let sq = disc.sqrt();
+                let (lo, hi) = (c.0 + (-qb - sq) / (2.0 * qa), c.0 + (-qb + sq) / (2.0 * qa));
+                // rig x of pixel x: ±((x + 0.5)/d - 0.5 - cx)
+                let (lo, hi) = if view.mirror { (-hi, -lo) } else { (lo, hi) };
+                let xa = ((lo + 0.5 + view.cx as f32) * d - 0.5).ceil() as i32;
+                let xb = ((hi + 0.5 + view.cx as f32) * d - 0.5).floor() as i32;
+                let (xa, xb) = (xa.max(px0), xb.min(px1));
+                if xa <= xb {
+                    let (i0, i1) = (at(xa, y), at(xb, y) + 1);
+                    own[i0..i1].fill(k);
+                    tpar[i0..i1].fill(0.0);
+                }
+            }
+        }
+        Shape::Tube { s, ra, rb, fuzz } => {
+            let n = s.len() - 1;
+            for i in 0..n {
+                let rmax = ra.max(*rb) + if i % 2 == 0 { *fuzz } else { 0.0 };
+                let segbox = cap(s[i], s[i + 1], rmax, rmax).bbox();
+                let (sx0, sy0, sx1, sy1) = view.px_box(segbox);
+                for y in sy0.max(py0)..=sy1.min(py1) {
+                    let ry = ry_of(y);
+                    if clipped(ry) {
+                        continue;
+                    }
+                    for x in sx0.max(px0)..=sx1.min(px1) {
+                        let idx = at(x, y);
+                        if own[idx] == k {
+                            continue; // a lower segment already claimed it
+                        }
+                        let (rx, _) = view.rig(x, y);
+                        let (t, d2) = seg(s[i], s[i + 1], rx, ry);
+                        let tt = (i as f32 + t) / n as f32;
+                        let rr = ra + (rb - ra) * tt + if i % 2 == 0 { *fuzz } else { 0.0 };
+                        if d2 <= rr * rr {
+                            own[idx] = k;
+                            tpar[idx] = tt;
+                        }
+                    }
+                }
+            }
+        }
+        _ => {
+            for y in py0..=py1 {
+                if clipped(ry_of(y)) {
+                    continue;
+                }
+                for x in px0..=px1 {
+                    let (rx, ry) = view.rig(x, y);
+                    if let Some(t) = sh.hit(rx, ry) {
+                        let idx = at(x, y);
+                        own[idx] = k;
+                        tpar[idx] = t;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Reference rasteriser (every pixel through `Shape::hit`), for tests.
+#[cfg(test)]
+fn fill_part_ref(sh: &Shape, k: u8, view: &View, a: &Area, own: &mut [u8], tpar: &mut [f32]) {
+    let (x0, y0, x1, y1) = view.px_box(sh.bbox());
+    for y in y0.max(a.by0)..=y1.min(a.by0 + a.bh as i32 - 1) {
+        for x in x0.max(a.bx0)..=x1.min(a.bx0 + a.bw as i32 - 1) {
+            let (rx, ry) = view.rig(x, y);
+            if a.clip.map(|c| ry > c).unwrap_or(false) {
+                continue;
+            }
+            if let Some(t) = sh.hit(rx, ry) {
+                let idx = (y - a.by0) as usize * a.bw + (x - a.bx0) as usize;
+                own[idx] = k;
+                tpar[idx] = t;
+            }
+        }
+    }
+}
+
+/// Rasteriser stage timings in ns (build, fill, near-outline, colour, strokes+details, face).
+pub static STAGES: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+#[inline]
+fn stage(i: usize, t0: std::time::Instant) {
+    STAGES[i].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Draws Poko with her feet centred at logical (cx, ground), at full resolution.
 fn draw_raw(cv: &mut Canvas, p: &Pose, cx: i32, ground: i32) -> HeadInfo {
+    let st0 = std::time::Instant::now();
     let rig = build(p);
+    stage(0, st0);
     let mirror = p.facing < 0;
     let d = cv.d as i32;
     let oy = ground + p.dy;
@@ -986,32 +1121,24 @@ fn draw_raw(cv: &mut Canvas, p: &Pose, cx: i32, ground: i32) -> HeadInfo {
     // local buffer covering the rig area, in real pixels
     let (bx0, by0) = ((cx - OX) * d, (oy - OY) * d);
     let (bw, bh) = ((BW * d) as usize, (BH * d) as usize);
+    let st0 = std::time::Instant::now();
     let mut own = vec![NONE; bw * bh];
     let mut tpar = vec![0.0f32; bw * bh];
     let clip_y = 0.34;
 
     // bounding box of everything drawn (post-processing only looks here)
     let (mut ux0, mut uy0, mut ux1, mut uy1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+    let area = Area { bx0, by0, bw, bh, clip: rig.clip.then_some(clip_y) };
     for (k, part) in rig.parts.iter().enumerate() {
         let (x0, y0, x1, y1) = view.px_box(part.s.bbox());
         ux0 = ux0.min(x0.max(bx0) - bx0);
         uy0 = uy0.min(y0.max(by0) - by0);
         ux1 = ux1.max(x1.min(bx0 + bw as i32 - 1) - bx0);
         uy1 = uy1.max(y1.min(by0 + bh as i32 - 1) - by0);
-        for y in y0.max(by0)..=y1.min(by0 + bh as i32 - 1) {
-            for x in x0.max(bx0)..=x1.min(bx0 + bw as i32 - 1) {
-                let (rx, ry) = view.rig(x, y);
-                if rig.clip && ry > clip_y {
-                    continue;
-                }
-                if let Some(t) = part.s.hit(rx, ry) {
-                    let idx = (y - by0) as usize * bw + (x - bx0) as usize;
-                    own[idx] = k as u8;
-                    tpar[idx] = t;
-                }
-            }
-        }
+        fill_part(&part.s, k as u8, &view, &area, &mut own, &mut tpar);
     }
+    stage(1, st0);
+    let st0 = std::time::Instant::now();
 
     let g_at = |own: &Vec<u8>, i: i32, j: i32| -> u8 {
         if i < 0 || j < 0 || i >= bw as i32 || j >= bh as i32 {
@@ -1074,8 +1201,14 @@ fn draw_raw(cv: &mut Canvas, p: &Pose, cx: i32, ground: i32) -> HeadInfo {
             }
         }
     }
+    stage(2, st0);
+    let st0 = std::time::Instant::now();
     let mut col = vec![b'.'; bw * bh];
+    let real_stripes = !comic || rig.dog;
     for j in ry0..=ry1 {
+        // row-only terms of the fur patterns
+        let ly_row = view.rig(bx0, by0 + j).1;
+        let (sin45, sin40) = ((ly_row * 0.45).sin(), (ly_row * 0.4).sin());
         for i in rx0..=rx1 {
             let idx = j as usize * bw + i as usize;
             let o = own[idx];
@@ -1124,10 +1257,14 @@ fn draw_raw(cv: &mut Canvas, p: &Pose, cx: i32, ground: i32) -> HeadInfo {
                     if (ly * 0.9).floor() as i32 % 2 == 0 { a } else { b }
                 }
                 m => {
-                    let (white, pink, mut stripe) = material(m, lx, ly, tpar[idx], rig.dog);
-                    if comic && stripe && !rig.dog {
-                        stripe = comic_stripe(m, lx, ly, tpar[idx]);
-                    }
+                    let (white, pink, s0) = material(m, lx, ly, tpar[idx], rig.dog, real_stripes, sin45);
+                    // comic stripes show where both patterns agree; the cheap comic
+                    // test runs first, the tabby maths only where it passes
+                    let stripe = if real_stripes {
+                        s0
+                    } else {
+                        comic_stripe(m, lx, ly, tpar[idx], sin40) && material(m, lx, ly, tpar[idx], false, true, sin45).2
+                    };
                     if pink {
                         b'P'
                     } else if white {
@@ -1155,6 +1292,8 @@ fn draw_raw(cv: &mut Canvas, p: &Pose, cx: i32, ground: i32) -> HeadInfo {
         }
     }
 
+    stage(3, st0);
+    let st0 = std::time::Instant::now();
     for (pts, w) in &rig.strokes {
         // only where the body itself shows (never over legs or tail)
         for seg in pts.windows(2) {
@@ -1174,12 +1313,15 @@ fn draw_raw(cv: &mut Canvas, p: &Pose, cx: i32, ground: i32) -> HeadInfo {
     for &(x, y, c) in &rig.details {
         view.fill(cv, &ell((x, y), (0.75, 0.65)), c);
     }
+    stage(4, st0);
+    let st0 = std::time::Instant::now();
     let ((hx, hy), front, k) = rig.head;
     if front {
         face_front(cv, &view, p, hx, hy, k);
     } else {
         face_side(cv, &view, p, hx, hy);
     }
+    stage(5, st0);
     let top = if front { hy - 15.5 * k } else { hy - 15.0 };
     let hx_c = if mirror { -hx } else { hx };
     HeadInfo {
@@ -1207,8 +1349,30 @@ struct Frame {
 
 struct FrameCache {
     frames: Vec<Frame>,
+    /// key -> index into `frames`
+    index: std::collections::HashMap<u64, usize>,
+    bytes: usize,
     clock: u64,
     scratch: Vec<u8>,
+}
+
+/// Rasterising a new pose costs ~0.3-1.5 ms; replaying a cached one ~5 µs. Keep
+/// as many as fit in this budget (runs are 8 bytes each).
+const CACHE_BYTES: usize = 12 << 20;
+const CACHE_MAX_FRAMES: usize = 6000;
+
+impl FrameCache {
+    fn evict_one(&mut self) {
+        let Some(j) = self.frames.iter().enumerate().min_by_key(|(_, f)| f.stamp).map(|(j, _)| j) else { return };
+        let gone = self.frames.swap_remove(j);
+        self.bytes -= gone.runs.len() * std::mem::size_of::<(u32, u16, u8)>();
+        self.index.remove(&gone.key);
+        if j < self.frames.len() {
+            // the last frame moved into slot j
+            let k = self.frames[j].key;
+            self.index.insert(k, j);
+        }
+    }
 }
 
 fn qz(v: f32, step: f32) -> f32 {
@@ -1216,12 +1380,17 @@ fn qz(v: f32, step: f32) -> f32 {
 }
 
 /// Snap the continuous parts of a pose to a small set of values.
-fn quantize(p: &Pose) -> Pose {
+pub(crate) fn quantize(p: &Pose) -> Pose {
     let mut q = *p;
     let tau = std::f32::consts::TAU;
     q.tail_phase = qz(p.tail_phase.rem_euclid(tau), tau / 24.0);
     q.tail_amp = qz(p.tail_amp, 0.25);
     q.walk = p.walk.map(|w| qz(w.rem_euclid(tau), tau / 16.0));
+    if let Some(w) = q.walk {
+        // while walking the tail sways with the stride: a walk cycle is then
+        // 16 frames, not 16 x 24 tail phases (all of which would miss the cache)
+        q.tail_phase = w;
+    }
     q.head_dx = qz(p.head_dx, 0.25);
     q.head_dy = qz(p.head_dy, 0.25);
     q.breathe = qz(p.breathe, 0.1);
@@ -1233,27 +1402,33 @@ fn quantize(p: &Pose) -> Pose {
     q
 }
 
-fn key_of(p: &Pose, cx: i32, ground: i32, d: usize) -> u64 {
+fn key_of(p: &Pose, cx: i32, ground: i32, d: usize, w: usize) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     format!("{:?}", p).hash(&mut h);
-    (cx, ground, d, crate::art::coat(), crate::art::custom_key(), crate::art::is_comic()).hash(&mut h);
+    (cx, ground, d, w, crate::art::coat(), crate::art::custom_key(), crate::art::is_comic()).hash(&mut h);
     h.finish()
 }
 
+/// Frame-cache misses so far (profiling).
+pub static MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn cache() -> std::sync::MutexGuard<'static, FrameCache> {
     static C: std::sync::OnceLock<std::sync::Mutex<FrameCache>> = std::sync::OnceLock::new();
-    C.get_or_init(|| std::sync::Mutex::new(FrameCache { frames: Vec::new(), clock: 0, scratch: Vec::new() })).lock().unwrap()
+    C.get_or_init(|| std::sync::Mutex::new(FrameCache { frames: Vec::new(), index: Default::default(), bytes: 0, clock: 0, scratch: Vec::new() }))
+        .lock()
+        .unwrap()
 }
 
 /// Draws Poko with her feet centred at logical (cx, ground), at full resolution.
 pub fn draw(cv: &mut Canvas, p: &Pose, cx: i32, ground: i32) -> HeadInfo {
     let q = quantize(p);
-    let key = key_of(&q, cx, ground, cv.d);
+    let key = key_of(&q, cx, ground, cv.d, cv.w);
     let mut c = cache();
     c.clock += 1;
     let clock = c.clock;
-    if let Some(f) = c.frames.iter_mut().find(|f| f.key == key) {
+    if let Some(&j) = c.index.get(&key) {
+        let f = &mut c.frames[j];
         f.stamp = clock;
         for &(i, n, col) in &f.runs {
             let i = i as usize;
@@ -1264,6 +1439,7 @@ pub fn draw(cv: &mut Canvas, p: &Pose, cx: i32, ground: i32) -> HeadInfo {
         return f.head;
     }
     // miss: rasterise onto a blank scratch canvas, then record the runs
+    MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut scratch = Canvas { w: cv.w, h: cv.h, lw: cv.lw, lh: cv.lh, d: cv.d, px: std::mem::take(&mut c.scratch) };
     scratch.px.clear();
     scratch.px.resize(cv.w * cv.h, b'.');
@@ -1287,13 +1463,14 @@ pub fn draw(cv: &mut Canvas, p: &Pose, cx: i32, ground: i32) -> HeadInfo {
     }
     let mut c = cache();
     c.scratch = scratch.px;
-    if c.frames.len() >= 192 {
-        // evict the least recently used frame
-        if let Some(j) = c.frames.iter().enumerate().min_by_key(|(_, f)| f.stamp).map(|(j, _)| j) {
-            c.frames.swap_remove(j);
-        }
-    }
     runs.shrink_to_fit();
+    let size = runs.len() * std::mem::size_of::<(u32, u16, u8)>();
+    while !c.frames.is_empty() && (c.bytes + size > CACHE_BYTES || c.frames.len() >= CACHE_MAX_FRAMES) {
+        c.evict_one();
+    }
+    c.bytes += size;
+    let j = c.frames.len();
+    c.index.insert(key, j);
     c.frames.push(Frame { key, stamp: clock, runs, head });
     head
 }
@@ -1640,4 +1817,103 @@ fn face_side(cv: &mut Canvas, v: &View, p: &Pose, hx: f32, hy: f32) {
     }
     v.line(cv, &[s(10.4, 3.6), s(14.6, 3.0)], 0.24, b'O');
     v.line(cv, &[s(10.4, 4.7), s(14.6, 5.3)], 0.24, b'O');
+}
+
+#[cfg(test)]
+mod raster_tests {
+    use super::*;
+
+    /// The fast rasteriser paths must match the per-pixel reference.
+    #[test]
+    fn fast_fill_matches_reference() {
+        let bodies = [
+            Body::Sit, Body::Loaf, Body::Curl, Body::Stand, Body::SideSit, Body::Stretch, Body::Crouch, Body::Pounce, Body::Arch,
+            Body::StandUp, Body::Dangle, Body::BellyUp, Body::Knead,
+        ];
+        let (mut total, mut diff) = (0usize, 0usize);
+        for dog in [false, true] {
+            for &body in &bodies {
+                for facing in [1, -1] {
+                    for i in 0..6 {
+                        let p = Pose {
+                            body,
+                            facing,
+                            dog,
+                            tail_phase: i as f32 * 1.1,
+                            walk: if body == Body::Stand { Some(i as f32 * 0.9) } else { None },
+                            tilt: if i % 2 == 0 { 0.12 } else { 0.0 },
+                            ..Pose::default()
+                        };
+                        crate::art::set_dog(dog);
+                        let rig = build(&p);
+                        for d in [2, 3, 5] {
+                            let view = View { cx: 142, oy: 102, d, mirror: facing < 0 };
+                            let (bx0, by0) = ((142 - OX) * d, (102 - OY) * d);
+                            let (bw, bh) = ((BW * d) as usize, (BH * d) as usize);
+                            let area = Area { bx0, by0, bw, bh, clip: rig.clip.then_some(0.34) };
+                            let (mut a, mut ta) = (vec![NONE; bw * bh], vec![0.0f32; bw * bh]);
+                            let (mut b, mut tb) = (vec![NONE; bw * bh], vec![0.0f32; bw * bh]);
+                            for (k, part) in rig.parts.iter().enumerate() {
+                                fill_part(&part.s, k as u8, &view, &area, &mut a, &mut ta);
+                                fill_part_ref(&part.s, k as u8, &view, &area, &mut b, &mut tb);
+                            }
+                            for j in 0..a.len() {
+                                if b[j] != NONE {
+                                    total += 1;
+                                }
+                                if a[j] != b[j] || (ta[j] - tb[j]).abs() > 1e-4 {
+                                    diff += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        crate::art::set_dog(false);
+        // float rounding on exact span edges may flip a rare boundary pixel
+        assert!(diff * 2000 < total, "fast rasteriser differs: {diff} of {total} px");
+        eprintln!("raster equivalence: {diff} differing px of {total}");
+    }
+
+    /// `cargo test --release raster_speed -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn raster_speed() {
+        let d = 3;
+        let poses: Vec<Pose> = [Body::Sit, Body::Stand, Body::Loaf, Body::Curl, Body::Stretch]
+            .iter()
+            .flat_map(|&body| (0..8).map(move |i| Pose { body, tail_phase: i as f32 * 0.8, walk: (body == Body::Stand).then_some(i as f32), ..Pose::default() }))
+            .collect();
+        let view = View { cx: 142, oy: 102, d, mirror: false };
+        let (bx0, by0) = ((142 - OX) * d, (102 - OY) * d);
+        let (bw, bh) = ((BW * d) as usize, (BH * d) as usize);
+        let rigs: Vec<Rig> = poses.iter().map(build).collect();
+        for (name, fast) in [("reference", false), ("fast", true)] {
+            let t0 = std::time::Instant::now();
+            for rig in &rigs {
+                let area = Area { bx0, by0, bw, bh, clip: rig.clip.then_some(0.34) };
+                let (mut a, mut ta) = (vec![NONE; bw * bh], vec![0.0f32; bw * bh]);
+                for (k, part) in rig.parts.iter().enumerate() {
+                    if fast {
+                        fill_part(&part.s, k as u8, &view, &area, &mut a, &mut ta);
+                    } else {
+                        fill_part_ref(&part.s, k as u8, &view, &area, &mut a, &mut ta);
+                    }
+                }
+            }
+            eprintln!("{name} fill: {:?} per pose", t0.elapsed() / rigs.len() as u32);
+        }
+        let mut cv = Canvas::new(176, 104, d as usize);
+        let t0 = std::time::Instant::now();
+        for p in &poses {
+            cv.clear();
+            draw_raw(&mut cv, p, 142, 102);
+        }
+        eprintln!("whole draw_raw: {:?} per pose", t0.elapsed() / poses.len() as u32);
+        let names = ["build", "fill", "near", "colour", "strokes+details", "face"];
+        for (i, n) in names.iter().enumerate() {
+            eprintln!("  {n}: {} µs", STAGES[i].load(std::sync::atomic::Ordering::Relaxed) / 1000 / poses.len() as u64);
+        }
+    }
 }

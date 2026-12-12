@@ -50,6 +50,25 @@ pub struct Window {
     min_keycode: u8,
     clip_wait: u8,
     clip_own: Option<Vec<u8>>,
+    /// an event read while waiting, handed out by the next poll()
+    pending: Option<Event>,
+    menu_wins: Vec<MenuWin>,
+    dirty_rows: Vec<bool>,
+    /// pixels sent to X so far (profiling)
+    pub uploaded: u64,
+    pub presents: u64,
+    pub exposes: u64,
+    /// window areas X asked us to repaint (Expose), as (x, y, w, h)
+    exposed: Vec<(usize, usize, usize, usize)>,
+    /// pointing-hand cursor (created on first use), and whether it's shown
+    hand: (u32, bool),
+}
+
+/// One level of the popup menu.
+struct MenuWin {
+    id: u32,
+    geo: (i32, i32, u16, u16),
+    prev: Vec<u32>,
 }
 
 /// A tiny extra window: the laser dot (click-through) or the ball (grabbable).
@@ -127,6 +146,14 @@ impl Window {
             min_keycode: 8,
             clip_wait: 0,
             clip_own: None,
+            pending: None,
+            menu_wins: Vec::new(),
+            dirty_rows: Vec::new(),
+            uploaded: 0,
+            presents: 0,
+            exposes: 0,
+            exposed: Vec::new(),
+            hand: (0, false),
         };
         let wa = w.work_area();
         w.scale = if scale_cfg > 0 { scale_cfg as usize } else { crate::auto_scale(wa.3) };
@@ -200,10 +227,29 @@ impl Window {
 
     pub fn poll(&mut self, out: &mut Vec<Ev>) -> Result<(), String> {
         loop {
-            let ev = self.conn.poll_for_event().map_err(|e| format!("X11 connection lost: {e}"))?;
+            let ev = match self.pending.take() {
+                Some(e) => Some(e),
+                None => self.conn.poll_for_event().map_err(|e| format!("X11 connection lost: {e}"))?,
+            };
             let Some(ev) = ev else { break };
+
             let sprite = |w: u32| self.sprites[1].as_ref().map(|s| s.id) == Some(w);
+            let menu_open = !self.menu_wins.is_empty();
             match ev {
+                // while the popup menu is open it gets all pointer + key input
+                Event::MotionNotify(e) if menu_open => out.push(Ev::MenuMotion { rx: e.root_x as i32, ry: e.root_y as i32 }),
+                Event::ButtonPress(e) if menu_open => out.push(Ev::MenuDown { rx: e.root_x as i32, ry: e.root_y as i32 }),
+                Event::ButtonRelease(e) if menu_open => out.push(Ev::MenuUp { rx: e.root_x as i32, ry: e.root_y as i32 }),
+                Event::KeyPress(e) if menu_open => {
+                    if let Some(k) = self.translate_key(e.detail, u16::from(e.state)) {
+                        out.push(Ev::MenuKey(k));
+                    }
+                }
+                Event::Expose(e) if self.menu_wins.iter().any(|m| m.id == e.window) => {
+                    if let Some(m) = self.menu_wins.iter_mut().find(|m| m.id == e.window) {
+                        m.prev.clear();
+                    }
+                }
                 Event::KeyPress(e) if self.bar.is_some() => {
                     if let Some(k) = self.translate_key(e.detail, u16::from(e.state)) {
                         out.push(Ev::BarKey(k));
@@ -280,95 +326,179 @@ impl Window {
                     rx: e.root_x as i32,
                     ry: e.root_y as i32,
                 }),
-                Event::Expose(_) => {
-                    self.prev.clear();
-                    self.prev_rects.clear();
-                    self.row_runs.clear();
+                Event::Expose(e) => {
+                    // Only the exposed area needs repainting. (Growing the shape
+                    // mask exposes the newly opaque pixels every frame; wiping the
+                    // whole previous frame here used to force a full re-upload.)
+                    self.exposes += 1;
+                    self.exposed.push((e.x as usize, e.y as usize, e.width as usize, e.height as usize));
                 }
                 _ => {}
             }
         }
+        crate::coalesce_motion(out);
         Ok(())
     }
 
-    pub fn present(&mut self, cv: &Canvas) {
-        if self.prev == cv.px {
+    /// Sleep until X has something for us, one of `extra` fds is readable, or
+    /// `timeout` passes. Input therefore wakes Poko immediately.
+    pub fn wait(&mut self, timeout: std::time::Duration, extra: &[i32]) {
+        use std::os::fd::AsRawFd;
+        let _ = self.conn.flush();
+        if self.pending.is_none() {
+            match self.conn.poll_for_event() {
+                Ok(Some(e)) => self.pending = Some(e),
+                Ok(None) => {}
+                Err(_) => return, // poll() reports the error
+            }
+        }
+        if self.pending.is_some() || timeout.is_zero() {
             return;
         }
-        let full = self.prev.len() != cv.px.len();
-        // Flicker-free: 1) shrink the visible shape to pixels opaque in BOTH frames,
-        // 2) upload the new pixels, 3) grow the shape to the new frame. The
-        // compositor never shows a stale or black (transparent) pixel.
-        // Row runs are cached; only rows that changed are rescanned.
+        let mut fds: Vec<libc::pollfd> = std::iter::once(self.conn.stream().as_raw_fd())
+            .chain(extra.iter().copied())
+            .map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 })
+            .collect();
+        let ms = timeout.as_millis().clamp(1, i32::MAX as u128) as i32;
+        // SAFETY: fds is a valid, initialised slice for the whole call.
+        unsafe {
+            libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms);
+        }
+    }
+
+    pub fn present(&mut self, cv: &Canvas) {
         let (cw, ch) = (cv.w, cv.h);
-        let mut new_runs: Vec<Vec<(i32, i32)>> = Vec::new();
+        let full = self.prev.len() != cv.px.len();
+        // one pass: which rows changed?
+        self.dirty_rows.clear();
+        self.dirty_rows.extend((0..ch).map(|y| full || self.prev[y * cw..(y + 1) * cw] != cv.px[y * cw..(y + 1) * cw]));
+        if !self.dirty_rows.iter().any(|&d| d) && self.exposed.is_empty() {
+            return;
+        }
+        self.presents += 1;
+        if let Some(path) = std::env::var_os("POKO_DIFF") {
+            // debug: every 40th present, write a mask of the changed pixels
+            if self.presents % 40 == 0 && !full {
+                let mut rgba = crate::art::canvas_rgba(cv, 1, Some([40, 40, 48, 255]));
+                for (i, (a, c)) in self.prev.iter().zip(&cv.px).enumerate() {
+                    if a != c {
+                        rgba[i * 4..i * 4 + 4].copy_from_slice(&[255, 0, 0, 255]);
+                    }
+                }
+                let f = format!("{}-{}.png", path.to_string_lossy(), self.presents / 40);
+                let _ = std::fs::write(f, crate::art::png(cv.w, cv.h, &rgba));
+            }
+        }
+        // Flicker-free: 1) grow the visible shape to old ∪ new (X keeps no pixels
+        // outside the shape), 2) upload the new pixels, 3) shrink it to the new
+        // frame. The compositor never shows a stale or black pixel.
+        // Row runs are cached; only rows that changed are rescanned.
         if self.has_shape {
             if full || self.row_runs.len() != ch {
-                self.row_runs = (0..ch).map(|y| row_runs(&self.prev, cv.w, y, cv.h)).collect();
+                self.row_runs = (0..ch).map(|y| row_runs(&self.prev, cw, y, ch)).collect();
             }
-            new_runs = (0..ch)
-                .map(|y| {
-                    if !full && self.prev.len() == cv.px.len() && self.prev[y * cw..(y + 1) * cw] == cv.px[y * cw..(y + 1) * cw] {
-                        self.row_runs[y].clone()
-                    } else {
-                        row_runs(&cv.px, cw, y, ch)
-                    }
-                })
-                .collect();
+            let fresh: Vec<(usize, Vec<(i32, i32)>)> = (0..ch).filter(|&y| self.dirty_rows[y]).map(|y| (y, row_runs(&cv.px, cw, y, ch))).collect();
             if !full {
-                // X keeps no pixels outside the visible shape, so first GROW it to
-                // old ∪ new, draw, then shrink to the new frame (no black flashes).
-                let uni: Vec<Vec<(i32, i32)>> = self.row_runs.iter().zip(&new_runs).map(|(a, b)| union(a, b)).collect();
-                let rects = runs_to_rects(&uni);
+                let uni: Vec<(usize, Vec<(i32, i32)>)> = fresh.iter().map(|(y, r)| (*y, union(&self.row_runs[*y], r))).collect();
+                let mut rows: Vec<&[(i32, i32)]> = self.row_runs.iter().map(|r| r.as_slice()).collect();
+                for (y, r) in &uni {
+                    rows[*y] = r;
+                }
+                let rects = runs_to_rects(&rows);
                 let key = rect_key(&rects);
                 if key != self.prev_rects {
                     let _ = self.conn.shape_rectangles(shape::SO::SET, shape::SK::BOUNDING, ClipOrdering::YX_BANDED, self.win, 0, 0, &rects);
                     self.prev_rects = key;
                 }
             }
+            for (y, r) in fresh {
+                self.row_runs[y] = r;
+            }
         }
+        // palette -> BGRX once per frame instead of once per pixel
+        let mut lut = [[0u8; 4]; 256];
+        for (i, e) in lut.iter_mut().enumerate() {
+            let v = rgba(i as u8);
+            *e = [v[2], v[1], v[0], 0];
+        }
+        // Damage tracking on a grid of TW x TH tiles (memcmp per tile row
+        // segment). Dirty tiles in a tile row merge into spans, identical spans
+        // in consecutive tile rows merge into one rectangle; only those
+        // rectangles are converted and uploaded. A wagging tail and a blink no
+        // longer drag the whole cat along.
+        const TW: usize = 32;
+        const TH: usize = 8;
+        let (nx, ny) = (cw.div_ceil(TW), ch.div_ceil(TH));
+        let mut spans: Vec<(usize, usize, usize, usize)> = Vec::new(); // (x0, x1, y0, y1) px
+        let mut open: Vec<(usize, usize, usize, usize)> = Vec::new();
+        let mut tiles = vec![false; nx];
+        // tiles X asked us to repaint
+        let mut forced = vec![false; nx * ny];
+        for (ex, ey, ew, eh) in self.exposed.drain(..) {
+            for ty in ey / TH..((ey + eh).div_ceil(TH)).min(ny) {
+                for tx in ex / TW..((ex + ew).div_ceil(TW)).min(nx) {
+                    forced[ty * nx + tx] = true;
+                }
+            }
+        }
+        for ty in 0..ny {
+            let (y0, y1) = (ty * TH, ((ty + 1) * TH).min(ch));
+            tiles.copy_from_slice(&forced[ty * nx..(ty + 1) * nx]);
+            if full {
+                tiles.iter_mut().for_each(|t| *t = true);
+            } else if self.dirty_rows[y0..y1].iter().any(|&d| d) {
+                for yy in (y0..y1).filter(|&yy| self.dirty_rows[yy]) {
+                    let r = yy * cw;
+                    for (tx, t) in tiles.iter_mut().enumerate() {
+                        if !*t {
+                            let (x0, x1) = (r + tx * TW, r + ((tx + 1) * TW).min(cw));
+                            *t = self.prev[x0..x1] != cv.px[x0..x1];
+                        }
+                    }
+                }
+            }
+            // spans of dirty tiles in this tile row
+            let mut row_spans = Vec::new();
+            let mut tx = 0;
+            while tx < nx {
+                if tiles[tx] {
+                    let s0 = tx;
+                    while tx < nx && tiles[tx] {
+                        tx += 1;
+                    }
+                    row_spans.push((s0 * TW, (tx * TW).min(cw)));
+                } else {
+                    tx += 1;
+                }
+            }
+            // extend rectangles that continue straight down, close the others
+            let mut next_open = Vec::new();
+            for r in open.drain(..) {
+                if let Some(i) = row_spans.iter().position(|&(a, b)| a == r.0 && b == r.1) {
+                    row_spans.remove(i);
+                    next_open.push((r.0, r.1, r.2, y1));
+                } else {
+                    spans.push(r);
+                }
+            }
+            for (a, b) in row_spans {
+                next_open.push((a, b, y0, y1));
+            }
+            open = next_open;
+        }
+        spans.extend(open);
         let max_bytes = self.max_req.saturating_sub(64).max(4096);
-        let mut y = 0;
-        while y < ch {
-            let dirty = |y: usize| full || self.prev[y * cw..(y + 1) * cw] != cv.px[y * cw..(y + 1) * cw];
-            if !dirty(y) {
-                y += 1;
-                continue;
-            }
-            let y0 = y;
-            while y < ch && dirty(y) {
-                y += 1;
-            }
-            // only the columns that actually changed in this band
-            let (mut x0, mut x1) = (cw, 0usize);
-            for yy in y0..y {
-                let r = yy * cw;
-                if full {
-                    x0 = 0;
-                    x1 = cw;
-                    break;
-                }
-                let a = &self.prev[r..r + cw];
-                let b = &cv.px[r..r + cw];
-                if let Some(f) = a.iter().zip(b).position(|(p, q)| p != q) {
-                    let l = cw - a.iter().zip(b).rev().position(|(p, q)| p != q).unwrap_or(0);
-                    x0 = x0.min(f);
-                    x1 = x1.max(l);
-                }
-            }
-            if x1 <= x0 {
-                continue;
-            }
+        for (x0, x1, y0, y1) in spans {
             let bw = x1 - x0;
+            self.uploaded += (bw * (y1 - y0)) as u64;
             let rows_per = (max_bytes / (bw * 4)).max(1);
             let mut ys = y0;
-            while ys < y {
-                let ye = (ys + rows_per).min(y);
+            while ys < y1 {
+                let ye = (ys + rows_per).min(y1);
                 self.buf.clear();
                 for yy in ys..ye {
                     for &c in &cv.px[yy * cw + x0..yy * cw + x1] {
-                        let v = rgba(c);
-                        self.buf.extend_from_slice(&[v[2], v[1], v[0], 0]);
+                        self.buf.extend_from_slice(&lut[c as usize]);
                     }
                 }
                 let _ = self.conn.put_image(
@@ -389,8 +519,8 @@ impl Window {
         self.prev.clear();
         self.prev.extend_from_slice(&cv.px);
         if self.has_shape {
-            let rects = runs_to_rects(&new_runs);
-            self.row_runs = new_runs;
+            let rows: Vec<&[(i32, i32)]> = self.row_runs.iter().map(|r| r.as_slice()).collect();
+            let rects = runs_to_rects(&rows);
             let key = rect_key(&rects);
             if key != self.prev_rects {
                 let _ = self.conn.shape_rectangles(shape::SO::SET, shape::SK::BOUNDING, ClipOrdering::YX_BANDED, self.win, 0, 0, &rects);
@@ -403,22 +533,129 @@ impl Window {
         }
     }
 
-    /// While Poko's menu is open, take the pointer so a click anywhere closes it.
-    pub fn grab(&mut self, on: bool) {
-        if on {
-            let _ = self.conn.grab_pointer(
-                false,
-                self.win,
-                EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION,
-                GrabMode::ASYNC,
-                GrabMode::ASYNC,
-                x11rb::NONE,
-                x11rb::NONE,
-                x11rb::CURRENT_TIME,
-            );
-        } else {
-            let _ = self.conn.ungrab_pointer(x11rb::CURRENT_TIME);
+    /// Pointing-hand cursor over clickable things (her toy belt).
+    pub fn set_hand(&mut self, on: bool) {
+        if on == self.hand.1 {
+            return;
         }
+        self.hand.1 = on;
+        if on && self.hand.0 == 0 {
+            // "hand2" from the standard X cursor font
+            let (Ok(font), Ok(cur)) = (self.conn.generate_id(), self.conn.generate_id()) else { return };
+            let _ = self.conn.open_font(font, b"cursor");
+            let _ = self.conn.create_glyph_cursor(cur, font, font, 60, 61, 0, 0, 0, 0xffff, 0xffff, 0xffff);
+            let _ = self.conn.close_font(font);
+            self.hand.0 = cur;
+        }
+        let cur = if on { self.hand.0 } else { x11rb::NONE };
+        let _ = self.conn.change_window_attributes(self.win, &ChangeWindowAttributesAux::new().cursor(cur));
+        let _ = self.conn.flush();
+    }
+
+    // ---------------------------------------------------------- popup menu
+
+    /// Menu HiDPI factor (same as the panel).
+    pub fn menu_scale(&self) -> f32 {
+        self.panel_scale()
+    }
+
+    /// No native menus on X11: the caller draws `crate::menu::Popup` levels.
+    pub fn native_menu(&mut self, _items: &[crate::menu::MenuItem], _at: (i32, i32)) -> Option<Option<usize>> {
+        None
+    }
+
+    /// Make the popup windows match the menu levels (one window per level),
+    /// uploading only the levels whose pixels changed.
+    pub fn menu_sync(&mut self, levels: &[crate::menu::Level]) {
+        // drop windows for levels that closed (or moved to a different size)
+        while self.menu_wins.len() > levels.len() {
+            if let Some(m) = self.menu_wins.pop() {
+                let _ = self.conn.destroy_window(m.id);
+            }
+        }
+        for (i, lv) in levels.iter().enumerate() {
+            let geo = (lv.x, lv.y, lv.w as u16, lv.h as u16);
+            if self.menu_wins.get(i).map(|m| m.geo != geo).unwrap_or(false) {
+                let m = self.menu_wins.remove(i);
+                let _ = self.conn.destroy_window(m.id);
+                // keep later windows: they are re-checked below
+                while self.menu_wins.len() > i {
+                    if let Some(m) = self.menu_wins.pop() {
+                        let _ = self.conn.destroy_window(m.id);
+                    }
+                }
+            }
+            if self.menu_wins.len() == i {
+                let Ok(id) = self.conn.generate_id() else { return };
+                let _ = self.conn.create_window(
+                    x11rb::COPY_DEPTH_FROM_PARENT,
+                    id,
+                    self.root,
+                    lv.x as i16,
+                    lv.y as i16,
+                    geo.2,
+                    geo.3,
+                    0,
+                    WindowClass::INPUT_OUTPUT,
+                    0,
+                    &CreateWindowAux::new().override_redirect(1).background_pixel(0xf7f7f9).event_mask(
+                        EventMask::EXPOSURE | EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION | EventMask::KEY_PRESS,
+                    ),
+                );
+                if self.has_shape {
+                    let r = crate::menu::radius_px(lv.ui.s);
+                    let rects: Vec<Rectangle> = (0..lv.h)
+                        .map(|y| {
+                            let (x0, w) = crate::menu::corner_inset(lv.w, lv.h, r, y);
+                            Rectangle { x: x0 as i16, y: y as i16, width: w as u16, height: 1 }
+                        })
+                        .collect();
+                    let _ = self.conn.shape_rectangles(shape::SO::SET, shape::SK::BOUNDING, ClipOrdering::YX_BANDED, id, 0, 0, &rects);
+                }
+                let _ = self.conn.change_property8(PropMode::REPLACE, id, AtomEnum::WM_NAME, AtomEnum::STRING, b"Poko menu");
+                let _ = self.conn.map_window(id);
+                let _ = self.conn.configure_window(id, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
+                self.menu_wins.push(MenuWin { id, geo, prev: Vec::new() });
+                if i == 0 {
+                    // a click anywhere else closes the menu; arrow keys navigate it
+                    let ev = EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION;
+                    let _ = self.conn.grab_pointer(true, id, ev, GrabMode::ASYNC, GrabMode::ASYNC, x11rb::NONE, x11rb::NONE, x11rb::CURRENT_TIME);
+                    let _ = self.conn.grab_keyboard(true, id, x11rb::CURRENT_TIME, GrabMode::ASYNC, GrabMode::ASYNC);
+                }
+            }
+            let ui = &lv.ui;
+            if self.menu_wins[i].prev == ui.px {
+                continue;
+            }
+            let id = self.menu_wins[i].id;
+            let max_rows = ((self.max_req.saturating_sub(64)) / (ui.w * 4)).max(1);
+            let mut y0 = 0;
+            while y0 < ui.h {
+                let y1 = (y0 + max_rows).min(ui.h);
+                self.buf.clear();
+                for &v in &ui.px[y0 * ui.w..y1 * ui.w] {
+                    self.buf.extend_from_slice(&[v as u8, (v >> 8) as u8, (v >> 16) as u8, 0]);
+                }
+                let _ = self.conn.put_image(ImageFormat::Z_PIXMAP, id, self.gc, ui.w as u16, (y1 - y0) as u16, 0, y0 as i16, 0, self.depth, &self.buf);
+                y0 = y1;
+            }
+            self.menu_wins[i].prev.clear();
+            self.menu_wins[i].prev.extend_from_slice(&ui.px);
+        }
+        let _ = self.conn.flush();
+    }
+
+    pub fn menu_close(&mut self) {
+        if self.menu_wins.is_empty() {
+            return;
+        }
+        let _ = self.conn.ungrab_pointer(x11rb::CURRENT_TIME);
+        let _ = self.conn.ungrab_keyboard(x11rb::CURRENT_TIME);
+        for m in self.menu_wins.drain(..) {
+            let _ = self.conn.destroy_window(m.id);
+        }
+        // the talk bar (if open) needs the keyboard back
+        self.bar_grabbed = false;
         let _ = self.conn.flush();
     }
 
@@ -490,21 +727,30 @@ impl Window {
         if self.panel_prev32 == ui.px {
             return;
         }
-        let max_rows = ((self.max_req.saturating_sub(64)) / (ui.w * 4)).max(1);
-        let mut y0 = 0;
-        while y0 < ui.h {
-            let y1 = (y0 + max_rows).min(ui.h);
+        // upload only bands of rows that changed (hover changes a few rows)
+        let full = self.panel_prev32.len() != ui.px.len();
+        let w = ui.w;
+        let max_rows = ((self.max_req.saturating_sub(64)) / (w * 4)).max(1);
+        let mut y = 0;
+        while y < ui.h {
+            let same = |y: usize| !full && self.panel_prev32[y * w..(y + 1) * w] == ui.px[y * w..(y + 1) * w];
+            if same(y) {
+                y += 1;
+                continue;
+            }
+            let y0 = y;
+            while y < ui.h && !same(y) && y - y0 < max_rows {
+                y += 1;
+            }
             self.buf.clear();
-            for &v in &ui.px[y0 * ui.w..y1 * ui.w] {
+            for &v in &ui.px[y0 * w..y * w] {
                 self.buf.extend_from_slice(&[v as u8, (v >> 8) as u8, (v >> 16) as u8, 0]);
             }
-            let _ = self.conn.put_image(ImageFormat::Z_PIXMAP, p, self.gc, ui.w as u16, (y1 - y0) as u16, 0, y0 as i16, 0, self.depth, &self.buf);
-            y0 = y1;
+            let _ = self.conn.put_image(ImageFormat::Z_PIXMAP, p, self.gc, w as u16, (y - y0) as u16, 0, y0 as i16, 0, self.depth, &self.buf);
         }
         self.panel_prev32.clear();
         self.panel_prev32.extend_from_slice(&ui.px);
         let _ = self.conn.flush();
-        self.buf = Vec::new();
     }
 
     /// Resize live (new pixel size).
@@ -887,7 +1133,8 @@ impl Window {
         if sp.prev != cv.px || !sp.mapped {
             if self.has_shape {
                 let runs: Vec<Vec<(i32, i32)>> = (0..cv.h).map(|y| row_runs(&cv.px, cv.w, y, cv.h)).collect();
-                let rects = runs_to_rects(&runs);
+                let rows: Vec<&[(i32, i32)]> = runs.iter().map(|r| r.as_slice()).collect();
+                let rects = runs_to_rects(&rows);
                 let _ = self.conn.shape_rectangles(shape::SO::SET, shape::SK::BOUNDING, ClipOrdering::YX_BANDED, id, 0, 0, &rects);
             }
             if !sp.mapped {
@@ -1041,6 +1288,8 @@ impl Window {
             0xff1b => Key::Esc,
             0xff52 => Key::Up,
             0xff54 => Key::Down,
+            0xff51 => Key::Left,
+            0xff53 => Key::Right,
             0x20..=0x7e | 0xa0..=0xff => Key::Char(char::from_u32(sym)?),
             0x0100_0000..=0x0110_ffff => Key::Char(char::from_u32(sym - 0x0100_0000)?),
             _ => return None,
@@ -1205,11 +1454,11 @@ fn intersect(a: &[(i32, i32)], b: &[(i32, i32)]) -> Vec<(i32, i32)> {
 }
 
 /// Merge identical consecutive rows of runs into YX-banded rectangles.
-fn runs_to_rects(rows: &[Vec<(i32, i32)>]) -> Vec<Rectangle> {
+fn runs_to_rects(rows: &[&[(i32, i32)]]) -> Vec<Rectangle> {
     let mut rects: Vec<Rectangle> = Vec::new();
     let mut band_start = 0usize;
-    let mut prev: Option<&Vec<(i32, i32)>> = None;
-    for (y, runs) in rows.iter().enumerate() {
+    let mut prev: Option<&[(i32, i32)]> = None;
+    for (y, &runs) in rows.iter().enumerate() {
         if !runs.is_empty() && prev == Some(runs) {
             for r in &mut rects[band_start..] {
                 r.height += 1;

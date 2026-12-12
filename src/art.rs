@@ -651,63 +651,6 @@ pub fn vstar(cv: &mut Canvas, cx: f32, cy: f32, s: f32, col: u8) {
 
 pub const INK_CH: u8 = b'O';
 
-pub const MENU_ROW: i32 = 7;
-
-fn menu_label(s: &str) -> String {
-    let t = s.trim_end_matches(" >").trim_end_matches('>');
-    let mut out = sentence_case(t.trim());
-    if s.ends_with('>') {
-        out.push_str("  ›");
-    }
-    out
-}
-
-/// Returns (x0, y0, w) of the menu box, in logical pixels.
-pub fn menu_box(items: &[String], right: i32, bottom: i32, d: usize) -> (i32, i32, i32) {
-    let size = (4.4 * d as f32).max(11.0);
-    let tw = items.iter().map(|s| text::width(&menu_label(s), size, Weight::Medium)).fold(0.0, f32::max);
-    let w = ((tw + 10.0 * d as f32) / d as f32).ceil() as i32;
-    let h = items.len() as i32 * MENU_ROW + 3;
-    ((right - w).max(0), (bottom - h).max(0), w)
-}
-
-/// A macOS-style context menu.
-pub fn draw_menu(cv: &mut Canvas, items: &[String], right: i32, bottom: i32, hover: Option<usize>) {
-    let d = cv.d as i32;
-    let (x0, y0, w) = menu_box(items, right, bottom, cv.d);
-    let h = items.len() as i32 * MENU_ROW + 3;
-    let t = ((d as f32) * 0.4).round().max(1.0) as i32;
-    rounded(cv, x0 * d, y0 * d, w * d, h * d, (2.6 * d as f32) as i32, b'b', b'o', t);
-    let size = (4.4 * d as f32).max(11.0);
-    let (_, lh) = text::metrics(size, Weight::Medium);
-    for (i, it) in items.iter().enumerate() {
-        let ry = (y0 + 1) * d + i as i32 * MENU_ROW * d + d / 2;
-        let on = hover == Some(i);
-        if on {
-            rounded(cv, x0 * d + d, ry, w * d - 2 * d, MENU_ROW * d, (1.6 * d as f32) as i32, b'A', b'A', 0);
-        }
-        let label = menu_label(it);
-        let ty = ry as f32 + (MENU_ROW * d) as f32 / 2.0 - lh / 2.0;
-        text_px(cv, &label, (x0 * d) as f32 + 4.0 * d as f32, ty, size, Weight::Medium, if on { Ink::OnAccent } else { Ink::OnPaper });
-    }
-}
-
-/// Returns the menu item under logical point (x, y).
-pub fn menu_hit(items: &[String], right: i32, bottom: i32, x: i32, y: i32, d: usize) -> Option<usize> {
-    let (x0, y0, w) = menu_box(items, right, bottom, d);
-    if x < x0 || x >= x0 + w || y < y0 + 1 {
-        return None;
-    }
-    let i = (y - y0 - 1) / MENU_ROW;
-    if i >= 0 && (i as usize) < items.len() {
-        Some(i as usize)
-    } else {
-        None
-    }
-}
-
-// ---------------------------------------------------------------- png (preview only)
-
 pub fn png(w: usize, h: usize, rgba_px: &[u8]) -> Vec<u8> {
     fn crc32(data: &[u8]) -> u32 {
         let mut c = 0xffff_ffffu32;

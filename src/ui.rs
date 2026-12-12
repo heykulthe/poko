@@ -10,6 +10,11 @@ pub struct Ui {
     pub h: usize,
     pub s: f32,
     pub px: Vec<u32>,
+    /// Dry run: draw calls only hash their parameters into `sig` (no pixels).
+    /// Running the same page code dry tells cheaply whether a redraw would
+    /// change anything.
+    pub dry: bool,
+    pub sig: u64,
 }
 
 #[inline]
@@ -28,12 +33,40 @@ fn mix(dst: u32, src: u32, a: f32) -> u32 {
 impl Ui {
     pub fn new(lw: usize, lh: usize, s: f32) -> Ui {
         let (w, h) = ((lw as f32 * s) as usize, (lh as f32 * s) as usize);
-        Ui { w, h, s, px: vec![0xffffff; w * h] }
+        Ui { w, h, s, px: vec![0xffffff; w * h], dry: false, sig: 0 }
+    }
+
+    /// FNV-1a over the bytes of a draw call (dry runs).
+    #[inline]
+    fn mix_sig(&mut self, bytes: &[u8]) {
+        let mut h = self.sig ^ 0xcbf2_9ce4_8422_2325;
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100_0000_01b3);
+        }
+        self.sig = h;
+    }
+
+    #[inline]
+    fn mix_f(&mut self, tag: u8, v: &[f32], c: u32) {
+        let mut b = Vec::with_capacity(v.len() * 4 + 5);
+        b.push(tag);
+        for x in v {
+            b.extend_from_slice(&x.to_bits().to_le_bytes());
+        }
+        b.extend_from_slice(&c.to_le_bytes());
+        self.mix_sig(&b);
+    }
+
+    /// Start a dry run (hash only) or a real one.
+    pub fn begin(&mut self, dry: bool) {
+        self.dry = dry;
+        self.sig = 0;
     }
 
     #[inline]
     fn put(&mut self, x: i32, y: i32, c: u32, a: f32) {
-        if a <= 0.0 || x < 0 || y < 0 || x as usize >= self.w || y as usize >= self.h {
+        if self.dry || a <= 0.0 || x < 0 || y < 0 || x as usize >= self.w || y as usize >= self.h {
             return;
         }
         let i = y as usize * self.w + x as usize;
@@ -41,11 +74,19 @@ impl Ui {
     }
 
     pub fn fill(&mut self, c: u32) {
+        if self.dry {
+            return self.mix_f(0, &[], c);
+        }
         self.px.fill(c);
     }
 
     /// Signed-distance rounded rectangle with a coverage callback.
     fn sdf_rect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, pad: f32, mut f: impl FnMut(f32) -> f32, c: u32) {
+        if self.dry {
+            // the coverage function differs per caller; sample it to tell them apart
+            let probe = [f(-1.0), f(0.0), f(0.7), f(3.0)];
+            return self.mix_f(1, &[x, y, w, h, r, pad, probe[0], probe[1], probe[2], probe[3]], c);
+        }
         let s = self.s;
         let (x0, y0) = (((x - pad) * s).floor() as i32, ((y - pad) * s).floor() as i32);
         let (x1, y1) = (((x + w + pad) * s).ceil() as i32, ((y + h + pad) * s).ceil() as i32);
@@ -56,7 +97,8 @@ impl Ui {
             for px in x0.max(0)..x1.min(self.w as i32) {
                 let qx = ((px as f32 + 0.5) - cx).abs() - (hx - rr);
                 let qy = ((py as f32 + 0.5) - cy).abs() - (hy - rr);
-                let out = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - rr;
+                // the sqrt only matters near the rounded corners and edges
+                let out = if qx > 0.0 || qy > 0.0 { (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() - rr } else { qx.max(qy) - rr };
                 let a = f(out);
                 if a > 0.0 {
                     self.put(px, py, c, a);
@@ -66,7 +108,45 @@ impl Ui {
     }
 
     pub fn rrect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, c: u32) {
-        self.sdf_rect(x, y, w, h, r, 1.0, |d| (0.5 - d).clamp(0.0, 1.0), c);
+        if self.dry {
+            return self.sdf_rect(x, y, w, h, r, 1.0, |d| (0.5 - d).clamp(0.0, 1.0), c);
+        }
+        // Opaque fast path: in rows away from the rounded corners the fully
+        // covered middle is an exact span, filled with one memset; only the
+        // anti-aliased rim goes through the distance function.
+        let s = self.s;
+        let (cx, cy) = ((x + w / 2.0) * s, (y + h / 2.0) * s);
+        let (hx, hy) = (w / 2.0 * s, h / 2.0 * s);
+        let rr = (r * s).min(hx).min(hy);
+        let m = (rr - 0.5).min(0.0);
+        let (x0, x1) = (((x - 1.0) * s).floor() as i32, ((x + w + 1.0) * s).ceil() as i32);
+        let (y0, y1) = (((y - 1.0) * s).floor() as i32, ((y + h + 1.0) * s).ceil() as i32);
+        for py in y0.max(0)..y1.min(self.h as i32) {
+            let qy = ((py as f32 + 0.5) - cy).abs() - (hy - rr);
+            // interior columns for this row (if the row is clear of the corners)
+            let (ia, ib) = if qy <= m {
+                let half = hx - rr + m;
+                (((cx - half) - 0.5).ceil() as i32, ((cx + half) - 0.5).floor() as i32)
+            } else {
+                (1, 0)
+            };
+            let row = py as usize * self.w;
+            for px in x0.max(0)..x1.min(self.w as i32) {
+                if px >= ia && px <= ib {
+                    continue;
+                }
+                let qx = ((px as f32 + 0.5) - cx).abs() - (hx - rr);
+                let out = if qx > 0.0 || qy > 0.0 { (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() - rr } else { qx.max(qy) - rr };
+                let a = (0.5 - out).clamp(0.0, 1.0);
+                if a > 0.0 {
+                    self.put(px, py, c, a);
+                }
+            }
+            let (a0, b0) = (ia.max(x0).max(0), ib.min(x1 - 1).min(self.w as i32 - 1));
+            if a0 <= b0 {
+                self.px[row + a0 as usize..=row + b0 as usize].fill(c);
+            }
+        }
     }
 
     #[allow(dead_code)]
@@ -102,6 +182,10 @@ impl Ui {
 
     /// Anti-aliased polygon (4x4 supersampling).
     pub fn poly(&mut self, pts: &[(f32, f32)], c: u32) {
+        if self.dry {
+            let v: Vec<f32> = pts.iter().flat_map(|p| [p.0, p.1]).collect();
+            return self.mix_f(2, &v, c);
+        }
         let s = self.s;
         let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
         for &(x, y) in pts {
@@ -143,6 +227,9 @@ impl Ui {
 
     /// Round-capped line segment.
     pub fn seg(&mut self, a: (f32, f32), b: (f32, f32), width: f32, c: u32) {
+        if self.dry {
+            return self.mix_f(3, &[a.0, a.1, b.0, b.1, width], c);
+        }
         let s = self.s;
         let (ax, ay, bx, by) = (a.0 * s, a.1 * s, b.0 * s, b.1 * s);
         let r = width * s / 2.0;
@@ -165,6 +252,9 @@ impl Ui {
     }
 
     pub fn hline(&mut self, x: f32, y: f32, w: f32, c: u32) {
+        if self.dry {
+            return self.mix_f(4, &[x, y, w], c);
+        }
         let s = self.s;
         let py = (y * s).round() as i32;
         for px in ((x * s) as i32)..(((x + w) * s) as i32) {
@@ -173,6 +263,10 @@ impl Ui {
     }
 
     pub fn text(&mut self, t: &str, x: f32, y: f32, size: f32, w: Weight, c: u32) {
+        if self.dry {
+            self.mix_sig(t.as_bytes());
+            return self.mix_f(5, &[x, y, size, w as u8 as f32], c);
+        }
         let s = self.s;
         let mut buf: Vec<(i32, i32, u8)> = Vec::new();
         text::draw(t, x * s, y * s, size * s, w, |px, py, cov| buf.push((px, py, cov)));
@@ -193,6 +287,10 @@ impl Ui {
 
     /// Copy a palette canvas (e.g. a Poko render) at real-pixel scale, skipping transparency.
     pub fn blit_canvas(&mut self, cv: &Canvas, x: f32, y: f32) {
+        if self.dry {
+            self.mix_sig(&cv.px);
+            return self.mix_f(6, &[x, y], 0);
+        }
         let (ox, oy) = ((x * self.s) as i32, (y * self.s) as i32);
         for j in 0..cv.h {
             for i in 0..cv.w {
@@ -288,5 +386,24 @@ pub fn icon(ui: &mut Ui, name: &str, cx: f32, cy: f32, r: f32, c: u32) {
             ui.seg(p(0.0, -0.55), p(0.0, 0.6), 0.2 * r, c);
         }
         _ => ui.circle(cx, cy, 0.5 * r, c),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// The opaque fast path must draw what the generic distance function draws.
+    #[test]
+    fn rrect_fast_path_matches() {
+        for s in [1.0f32, 2.0, 1.5] {
+            let mut a = Ui::new(120, 90, s);
+            let mut b = Ui::new(120, 90, s);
+            for (x, y, w, h, r) in [(3.0, 4.0, 60.0, 40.0, 8.0), (10.5, 20.25, 33.3, 12.0, 6.0), (0.0, 0.0, 120.0, 90.0, 0.0), (50.0, 50.0, 20.0, 20.0, 10.0)] {
+                a.rrect(x, y, w, h, r, 0x336699);
+                b.sdf_rect(x, y, w, h, r, 1.0, |d| (0.5 - d).clamp(0.0, 1.0), 0x336699);
+            }
+            let diff = a.px.iter().zip(&b.px).filter(|(p, q)| p != q).count();
+            assert_eq!(diff, 0, "scale {s}: {diff} px differ");
+        }
     }
 }

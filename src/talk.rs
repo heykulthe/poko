@@ -24,6 +24,8 @@ pub enum Key {
     Esc,
     Up,
     Down,
+    Left,
+    Right,
     ClearLine,
     DeleteWord,
     Paste(String),
@@ -107,6 +109,7 @@ impl Brain {
                 bar.text.push_str(&s);
             }
             Key::Esc => self.bar = None,
+            Key::Left | Key::Right => {}
             Key::Up | Key::Down => {
                 if self.cmd_hist.is_empty() {
                     return;

@@ -342,6 +342,10 @@ pub fn which(cmd: &str) -> Option<PathBuf> {
     std::env::split_paths(&path).map(|d| d.join(cmd)).find(|p| p.is_file())
 }
 
+/// Master switch: all audio (clips, focus noise, notification sounds, future TTS)
+/// is off until the sounds get refined. Flip to `true` to bring them back.
+pub const SOUND_ENABLED: bool = false;
+
 pub struct Sounds {
     dir: PathBuf,
     player: Option<(PathBuf, Vec<&'static str>)>,
@@ -391,6 +395,9 @@ impl Sounds {
     }
 
     pub fn play(&mut self, s: Snd, dog: bool) {
+        if !SOUND_ENABLED {
+            return;
+        }
         self.reap();
         if self.children.len() > 2 || self.vol == 0 {
             return;
@@ -443,6 +450,9 @@ impl Sounds {
     }
 
     pub fn set_noise(&mut self, on: bool) -> bool {
+        if on && !SOUND_ENABLED {
+            return false;
+        }
         self.noise_on = on;
         if !on {
             if let Some(mut c) = self.noise.take() {
@@ -478,14 +488,19 @@ pub fn notify(msg: &str) {
     let mut cmd = if cfg!(target_os = "macos") {
         let esc = msg.replace('\\', "").replace('"', "'");
         let mut c = Command::new("osascript");
-        c.arg("-e").arg(format!("display notification \"{esc}\" with title \"Poko\" sound name \"Purr\""));
+        let snd = if SOUND_ENABLED { " sound name \"Purr\"" } else { "" };
+        c.arg("-e").arg(format!("display notification \"{esc}\" with title \"Poko\"{snd}"));
         c
     } else {
         if which("notify-send").is_none() {
             return;
         }
         let mut c = Command::new("notify-send");
-        c.args(["-a", "Poko", "-u", "normal", "Poko =^.^="]).arg(msg);
+        c.args(["-a", "Poko", "-u", "normal"]);
+        if !SOUND_ENABLED {
+            c.args(["-h", "boolean:suppress-sound:true"]);
+        }
+        c.arg("Poko =^.^=").arg(msg);
         c
     };
     if let Ok(mut child) = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
@@ -498,6 +513,21 @@ pub fn notify(msg: &str) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sound_switch_silences_everything() {
+        if SOUND_ENABLED {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("poko-snd-test-{}", std::process::id()));
+        let mut s = Sounds::new(dir.clone(), 80);
+        s.play(Snd::Meow, false);
+        s.play(Snd::Purr, true);
+        assert!(s.children.is_empty(), "no player process may be spawned");
+        assert!(!s.set_noise(true), "focus noise stays off");
+        assert!(s.noise.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     use super::*;
 
     #[test]

@@ -4,6 +4,7 @@
 
 use crate::art::{self, Canvas, CAT_CX, GROUND, H, W};
 use crate::cat::{self, Body, Ears, Eyes, Mouth, Paws, Pose, Wear};
+use crate::menu::MenuItem;
 use crate::sound::Snd;
 use crate::store::{Config, State};
 use crate::telemetry::Snapshot;
@@ -94,6 +95,9 @@ pub enum Fx {
     Scale(i32),
     Panel,
     Volume(u32),
+    /// show the right-click menu at a screen point
+    Menu(Vec<MenuItem>, i32, i32),
+    MenuClose,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -291,14 +295,6 @@ struct Drag {
     moved: bool,
 }
 
-struct Menu {
-    page: Page,
-    items: Vec<(String, Act)>,
-    hover: Option<usize>,
-}
-
-const MENU_RIGHT: i32 = CAT_CX - 26;
-const MENU_BOTTOM: i32 = H as i32 - 2;
 
 const MEOWS: &[&str] = &["MEOW!", "MRRP?", "MEW :3", "NYA~", "MEOW MEOW!", "MRRROW", "PRRR...", "MRRRP ♥"];
 const TIPS: &[&str] = &[
@@ -446,7 +442,8 @@ pub struct Brain {
     last_click: f64,
     drag: Option<Drag>,
     brushing: bool,
-    menu: Option<Menu>,
+    menu_shown: bool,
+    menu_acts: Vec<Act>,
     stance: Body,
     last_purr: f64,
     last_minute: f64,
@@ -483,7 +480,6 @@ pub struct Brain {
     sabotage_started: bool,
     /// fraction of a tick elapsed (for smooth in-between frames)
     pub frac: f32,
-    menu_t: u64,
     bread_until: f64,
     last_ptr: (i32, i32, u64),
     // the world (platforms, flight, navigation)
@@ -590,7 +586,8 @@ impl Brain {
             last_click: 0.0,
             drag: None,
             brushing: false,
-            menu: None,
+            menu_shown: false,
+            menu_acts: Vec::new(),
             stance: Body::Sit,
             last_purr: 0.0,
             last_minute: now,
@@ -625,7 +622,6 @@ impl Brain {
             soul_pop: 0,
             sabotage_started: false,
             frac: 0.0,
-            menu_t: 0,
             bread_until: 0.0,
             last_ptr: (0, 0, 0),
             plats: Vec::new(),
@@ -769,10 +765,6 @@ impl Brain {
         self.st.species == "dog"
     }
 
-    pub fn menu_open(&self) -> bool {
-        self.menu.is_some()
-    }
-
     /// How often to draw in-between frames: busy = 16 fps, calm = 8 fps, asleep = 4 fps.
     pub fn render_rate(&self) -> u32 {
         if self.drag.is_some() || self.busy() || self.nav.is_some() || self.air.is_some() || self.pending_jump.is_some() || self.belt.is_some() || !matches!(self.mode, Mode::Idle | Mode::Sleep | Mode::Look | Mode::Purr) {
@@ -792,6 +784,9 @@ impl Brain {
     }
 
     fn sound(&mut self, s: Snd) {
+        if !crate::sound::SOUND_ENABLED {
+            return;
+        }
         if self.st.sound && self.cfg.sound && !self.quiet() && self.focus_until.is_none() {
             self.fx.push(Fx::Sound(s));
         }
@@ -843,7 +838,7 @@ impl Brain {
     fn interruptible(&self) -> bool {
         matches!(self.mode, Mode::Idle | Mode::Groom | Mode::Yawn | Mode::Look | Mode::Sleep | Mode::Grumpy | Mode::Walk | Mode::Knead)
             && self.drag.is_none()
-            && self.menu.is_none()
+            && !self.menu_shown
             && !self.busy()
     }
 
@@ -978,7 +973,7 @@ impl Brain {
             }
         }
         if stage == 2 && self.cfg.sabotage {
-            if !self.sabotage_started && self.drag.is_none() && self.menu.is_none() {
+            if !self.sabotage_started && self.drag.is_none() && !self.menu_shown {
                 self.sabotage_started = true;
                 self.start_rift(now);
             }
@@ -1314,10 +1309,6 @@ THANK YOU ♥".into(), 3.0));
                 self.emit_v(PK::Snow, x, (GROUND - 62) as f32, vx, 0.3, 200);
             }
         }
-        // menus close by themselves if left alone
-        if self.menu.is_some() && self.t > self.menu_t + (FPS * 12) as u64 {
-            self.menu = None;
-        }
     }
 
     /// Stage "subtle hint": the last 10 minutes before a break is due.
@@ -1546,7 +1537,7 @@ THANK YOU ♥".into(), 3.0));
                     let x = cx + self.rng.range(-14.0, 14.0);
                     self.emit(PK::Sparkle, x, top + 6.0);
                 }
-                if self.t >= self.next_idle && self.drag.is_none() && self.menu.is_none() && !self.busy() {
+                if self.t >= self.next_idle && self.drag.is_none() && !self.menu_shown && !self.busy() {
                     self.idle_action(now);
                 }
             }
@@ -2401,7 +2392,7 @@ THANK YOU ♥".into(), 3.0));
             self.rage_until = now + 60.0;
             self.say_one(&["DEEP BREATH...\nIT'S OK ♥", "HEY. BREATHE.\nYOU GOT THIS", "*CALMING PURR*\n♥"], 5.0);
             self.set_mode(Mode::Purr, 3.0);
-            if !self.noise_on {
+            if !self.noise_on && crate::sound::SOUND_ENABLED {
                 self.noise_on = true;
                 self.noise_auto_off = now + 60.0;
                 self.fx.push(Fx::Noise(true));
@@ -2545,7 +2536,7 @@ THANK YOU ♥".into(), 3.0));
                     "hyper" => Act::SetActivity(3),
                     _ => return,
                 };
-                self.menu = None;
+                self.close_menu();
                 self.act(a, now);
             }
             ("debug", _) => {
@@ -2690,13 +2681,7 @@ THANK YOU ♥".into(), 3.0));
     }
 
     pub fn on_down(&mut self, btn: u8, lx: i32, ly: i32, rx: i32, ry: i32, on_cat: bool, now: f64) {
-        if let Some(m) = self.menu.take() {
-            if btn == 1 {
-                let labels: Vec<String> = m.items.iter().map(|i| i.0.clone()).collect();
-                if let Some(i) = art::menu_hit(&labels, MENU_RIGHT, MENU_BOTTOM, lx, ly, self.scale.max(1) as usize) {
-                    self.act(m.items[i].1, now);
-                }
-            }
+        if self.menu_shown {
             return;
         }
         // her toy belt and bubble buttons come first
@@ -2796,7 +2781,7 @@ THANK YOU ♥".into(), 3.0));
             }
         }
         match btn {
-            3 => self.open_menu(Page::Main, now),
+            3 => self.open_menu(now),
             2 => {
                 if on_cat {
                     self.act(Act::HighFive, now)
@@ -2840,12 +2825,12 @@ THANK YOU ♥".into(), 3.0));
             }
             _ => return,
         };
-        self.menu = None;
+        self.close_menu();
         self.act(a, now);
     }
 
     pub fn on_scroll(&mut self, on_cat: bool, now: f64) {
-        if !on_cat || self.menu.is_some() {
+        if !on_cat || self.menu_shown {
             return;
         }
         if !matches!(self.mode, Mode::Purr) {
@@ -2862,6 +2847,30 @@ THANK YOU ♥".into(), 3.0));
     }
 
     pub fn on_motion(&mut self, lx: i32, ly: i32, rx: i32, ry: i32, on_cat: bool) {
+        self.pointer = Some((rx, ry));
+        self.motion(lx, ly, rx, ry, on_cat);
+        // hover feedback straight from the event, not on the next tick
+        let now = self.now;
+        self.step_belt(now);
+    }
+
+    /// The input clock: events between ticks see the real time.
+    pub fn touch(&mut self, now: f64) {
+        if now > self.now {
+            self.now = now;
+        }
+    }
+
+    /// A cheap fingerprint of what hover/click feedback looks like right now.
+    /// When it changes after input, the frame is drawn immediately.
+    pub fn ui_sig(&self) -> u64 {
+        let opt = |o: Option<usize>| o.map(|h| h as u64 + 1).unwrap_or(0);
+        let belt = self.belt.as_ref().map(|b| 1 + opt(b.hover)).unwrap_or(0);
+        let menu = self.menu_shown as u64;
+        belt | menu << 8 | (self.drag.is_some() as u64) << 16 | (self.mode as u64) << 20 | (self.bubble.is_some() as u64) << 28
+    }
+
+    fn motion(&mut self, lx: i32, ly: i32, rx: i32, ry: i32, on_cat: bool) {
         // a cursor whooshing past makes her jump
         let (px, py, pt) = self.last_ptr;
         let dist = ((rx - px).pow(2) + (ry - py).pow(2)) as f32;
@@ -2870,14 +2879,6 @@ THANK YOU ♥".into(), 3.0));
         if dist.sqrt() / dt as f32 > 260.0 && on_cat && self.mode == Mode::Idle && !self.busy() && self.rng.chance(0.5) {
             self.say("!!", 1.0);
             self.set_mode(Mode::Startle, 1.2);
-        }
-        if let Some(m) = &mut self.menu {
-            let labels: Vec<String> = m.items.iter().map(|i| i.0.clone()).collect();
-            let h = art::menu_hit(&labels, MENU_RIGHT, MENU_BOTTOM, lx, ly, self.scale.max(1) as usize);
-            if h != m.hover {
-                self.menu_t = self.t;
-            }
-            m.hover = h;
         }
         if self.brushing {
             if let Fun::Brush { until, strokes } = &mut self.fun {
@@ -3103,140 +3104,167 @@ THANK YOU ♥".into(), 3.0));
         }
     }
 
-    fn open_menu(&mut self, page: Page, now: f64) {
-        let mut v: Vec<(String, Act)> = Vec::new();
-        let on = |b: bool| if b { "ON" } else { "OFF" };
-        match page {
-            Page::Main => {
-                if self.attn_since.is_some() {
-                    v.push(("START BREAK ♥".into(), Act::Break));
-                    v.push(("SNOOZE 10 MIN".into(), Act::Snooze));
-                } else if let Some(u) = self.break_until {
-                    let left = (u - now).max(0.0) as i64;
-                    v.push((format!("END BREAK ({}:{:02})", left / 60, left % 60), Act::EndBreak));
-                } else if let Some(f) = self.focus_until {
-                    let left = (f - now).max(0.0) as i64;
-                    v.push((format!("STOP FOCUS ({}:{:02})", left / 60, left % 60), Act::StopFocus));
-                } else {
-                    let m = ((self.next_break - now) / 60.0).ceil().max(0.0) as i64;
-                    v.push((format!("BREAK NOW ({m}M)"), Act::Break));
-                }
-                if let Some((pid, name, _)) = &self.rogue {
-                    v.insert(0, (format!("POUNCE {} ({pid})", short(name, 10).to_uppercase()), Act::KillPid(*pid)));
-                    v.insert(1, ("  IGNORE IT".into(), Act::IgnorePid(*pid)));
-                }
-                v.push(("TELL POKO...".into(), Act::TalkBar));
-                if self.follow {
-                    v.push(("STAY HERE".into(), Act::Stay));
-                } else {
-                    v.push(("FOLLOW ME".into(), Act::Follow));
-                }
-                v.push(("MORE GAMES >".into(), Act::Open(Page::Play)));
-                v.push(("WELLNESS >".into(), Act::Open(Page::Well)));
-                v.push(("TOOLS >".into(), Act::Open(Page::Magic)));
-                v.push((if self.is_dog() { "TRANSFORM: CAT" } else { "TRANSFORM: DOG" }.into(), Act::Transform));
-                v.push(("SETTINGS".into(), Act::Panel));
-                if self.quiet() {
-                    v.push(("WAKE UP".into(), Act::Wake));
-                } else {
-                    v.push(("QUIET 1 HOUR".into(), Act::Quiet));
-                }
-                v.push(("BYE (QUIT)".into(), Act::Quit));
-            }
-            Page::Play => {
-                v.push(("LASER CHASE".into(), Act::Laser));
-                v.push(("FEATHER WAND".into(), Act::Feather));
-                v.push(("CATCH THE FISH".into(), Act::Fish));
-                v.push(("HIDE & SEEK".into(), Act::Hide));
-                v.push(("< BACK".into(), Act::Open(Page::Main)));
-            }
-            Page::Care => {
-                v.push(("FEED KIBBLE".into(), Act::Feed));
-                v.push(("TUNA CAN".into(), Act::Tuna));
-                v.push(("CAT MILK".into(), Act::Milk));
-                v.push(("GIVE TREAT".into(), Act::Treat));
-                v.push(("FRESH WATER".into(), Act::Water));
-                v.push(("BRUSH FUR".into(), Act::Brush));
-                v.push(("BATH (EEK)".into(), Act::Bath));
-                v.push(("HIGH FIVE".into(), Act::HighFive));
-                v.push(("SLOW BLINK ♥".into(), Act::SlowBlink));
-                v.push(("< BACK".into(), Act::Open(Page::Main)));
-            }
-            Page::Well => {
-                if self.focus_until.is_some() || self.pomo {
-                    v.push(("STOP FOCUS".into(), Act::StopFocus));
-                } else {
-                    v.push(("FOCUS 25 MIN".into(), Act::Focus));
-                }
-                v.push(("BREATHE WITH ME".into(), Act::Breathe));
-                v.push(("STRETCH WITH ME".into(), Act::Routine));
-                v.push(("EYE GYM".into(), Act::EyeGym));
-                v.push((format!("I DRANK WATER ({})", self.st.waters_today), Act::Drank));
-                v.push((format!("PURR NOISE: {}", if self.noise_on { "ON" } else { "OFF" }), Act::PurrNoise));
-                v.push(("TODAY'S STATS".into(), Act::Today));
-                v.push(("< BACK".into(), Act::Open(Page::Main)));
-            }
-            Page::Wardrobe => {
-                let lv = self.level();
-                let dec = self.local(now).1 == 12;
-                let mark = |b: bool| if b { "✓ " } else { "  " };
-                v.push((format!("{}AUTO (SEASONAL)", mark(self.st.wear == "auto")), Act::WearAuto));
-                v.push((format!("{}NOTHING", mark(self.st.wear == "none")), Act::WearSet(Wear::None)));
-                for w in Wear::ALL {
-                    let need = w.level(dec);
-                    if lv >= need {
-                        v.push((format!("{}{}", mark(self.st.wear == w.key()), w.name()), Act::WearSet(w)));
-                    } else {
-                        v.push((format!("  LV{need} ?????"), Act::Locked(need)));
-                    }
-                }
-                v.push(("< BACK".into(), Act::Open(Page::Main)));
-            }
-            Page::Magic => {
-                v.push(("CLIPBOARD MAGIC".into(), Act::Alchemy));
-                v.push(("CLAW-SLASH OCR".into(), Act::Ocr));
-                v.push((if self.st.soul.is_empty() { "SAVE MY THOUGHT" } else { "NEW THOUGHT ORB" }.into(), Act::Soul));
-                v.push(("VOID SCROLL".into(), Act::Scroll));
-                v.push(("STASH COPIED FILE".into(), Act::StashFile));
-                v.push(("TIDY SCREENSHOTS".into(), Act::StashShots));
-                v.push(("TIDY WINDOWS".into(), Act::Tile));
-                v.push(("< BACK".into(), Act::Open(Page::Main)));
-            }
-            Page::Settings => {
-                let size = match self.scale {
-                    0..=2 => "SMALL",
-                    3 => "MEDIUM",
-                    4 => "LARGE",
-                    _ => "HUGE",
-                };
-                v.push((format!("SIZE: {size}"), Act::Size));
-                v.push((format!("SOUND: {}", on(self.st.sound)), Act::Sound));
-                let coat = if self.st.coat.is_empty() { self.cfg.coat.to_uppercase() } else { self.st.coat.to_uppercase() };
-                v.push((format!("COAT: {coat}"), Act::Coat));
-                v.push((format!("SNOW: {}", on(self.st.snow)), Act::Snow));
-                v.push((format!("EYE BREAKS: {}", on(self.eye_breaks_on())), Act::EyeBreaks));
-                v.push((format!("POSTURE: {}", on(self.posture_on())), Act::Posture));
-                if self.quiet() {
-                    v.push(("WAKE UP POKO".into(), Act::Wake));
-                } else {
-                    v.push(("QUIET 1 HOUR".into(), Act::Quiet));
-                }
-                v.push(("HIDE 30 MIN".into(), Act::Hide30));
-                v.push(("TEST BREAK HEX".into(), Act::Sabotage));
-                if self.st.home.is_some() {
-                    v.push(("GO TO CORNER".into(), Act::Home));
-                }
-                v.push(("< BACK".into(), Act::Open(Page::Main)));
-            }
-        }
-        if self.is_dog() {
-            for it in &mut v {
-                it.0 = dogify(&it.0);
-            }
-        }
-        self.menu = Some(Menu { page, items: v, hover: None });
-        self.menu_t = self.t;
+    /// Right-click: build the menu tree and ask the platform to show it at the cursor.
+    fn open_menu(&mut self, now: f64) {
+        let items = self.menu_tree(now);
+        let at = self.pointer.unwrap_or(self.feet());
         self.bubble = None;
+        self.belt = None;
+        self.fx.push(Fx::Menu(items, at.0, at.1));
+    }
+
+    /// The whole right-click menu. Leaf ids index into `menu_acts`.
+    pub(crate) fn menu_tree(&mut self, now: f64) -> Vec<MenuItem> {
+        let mut acts: Vec<Act> = Vec::new();
+        let mut it = |label: &str, a: Act| -> MenuItem {
+            acts.push(a);
+            MenuItem::item(label, acts.len() - 1)
+        };
+        let key = |k: &str| if cfg!(target_os = "macos") { format!("⌃⌥{k}") } else { format!("Ctrl+Alt+{k}") };
+        let mmss = |secs: f64| {
+            let s = secs.max(0.0) as i64;
+            format!("{}:{:02}", s / 60, s % 60)
+        };
+        let mut v: Vec<MenuItem> = Vec::new();
+        if let Some((pid, name, _)) = self.rogue.clone() {
+            v.push(it(&format!("Pounce on {}", short(&name, 16)), Act::KillPid(pid)).hint(format!("pid {pid}")));
+            v.push(it("Let it live", Act::IgnorePid(pid)));
+            v.push(MenuItem::sep());
+        }
+        if self.attn_since.is_some() {
+            v.push(it("Start my break", Act::Break));
+            v.push(it("Snooze 10 min", Act::Snooze));
+        } else if let Some(u) = self.break_until {
+            v.push(it("End break", Act::EndBreak).hint(mmss(u - now)));
+        } else if let Some(f) = self.focus_until {
+            v.push(it("Stop focus", Act::StopFocus).hint(mmss(f - now)));
+        } else {
+            let m = ((self.next_break - now) / 60.0).ceil().max(0.0) as i64;
+            v.push(it("Take a break now", Act::Break).hint(format!("in {m} min")));
+        }
+        v.push(MenuItem::sep());
+        v.push(it("Tell Poko…", Act::TalkBar).hint(key("Space")));
+        v.push(it("Come here", Act::ComeHere).hint(key("H")));
+        v.push(if self.follow { it("Stay here", Act::Stay) } else { it("Follow me", Act::Follow) });
+        v.push(MenuItem::sep());
+        let laser_on = matches!(self.fun, Fun::Laser { .. });
+        v.push(MenuItem::sub(
+            "Play",
+            vec![
+                it(if laser_on { "Put the laser away" } else { "Laser pointer" }, Act::Laser).hint(key("L")),
+                it(if self.ball.is_some() { "Put the ball away" } else { "Ball" }, Act::Ball),
+                it("Feather wand", Act::Feather),
+                it("Catch the fish", Act::Fish),
+                it("Hide & seek", Act::Hide),
+                it("Yarn", Act::Yarn),
+                it("Cardboard box", Act::Box),
+                it("Catnip", Act::Catnip),
+                it("Go explore", Act::Explore),
+            ],
+        ));
+        v.push(MenuItem::sub(
+            "Care",
+            vec![
+                it("Feed kibble", Act::Feed),
+                it("Tuna can", Act::Tuna),
+                it(if self.is_dog() { "Dog milk" } else { "Cat milk" }, Act::Milk),
+                it("Treat", Act::Treat),
+                it("Fresh water", Act::Water),
+                MenuItem::sep(),
+                it("Brush fur", Act::Brush),
+                it("Bath (eek)", Act::Bath),
+                it("Belly rub", Act::Belly),
+                it("High five", Act::HighFive),
+                it("Slow blink ♥", Act::SlowBlink),
+            ],
+        ));
+        let lv = self.level();
+        let dec = self.local(now).1 == 12;
+        let mut wear = vec![
+            it("Auto (seasonal)", Act::WearAuto).checked(self.st.wear == "auto"),
+            it("Nothing", Act::WearSet(Wear::None)).checked(self.st.wear == "none"),
+            MenuItem::sep(),
+        ];
+        for w in Wear::ALL {
+            let need = w.level(dec);
+            if lv >= need {
+                wear.push(it(&panel::titlecase(w.name()), Act::WearSet(w)).checked(self.st.wear == w.key()));
+            } else {
+                wear.push(MenuItem::disabled("???").hint(format!("level {need}")));
+            }
+        }
+        v.push(MenuItem::sub("Wear", wear));
+        let focus = self.focus_until.is_some() || self.pomo;
+        v.push(MenuItem::sub(
+            "Wellness",
+            vec![
+                it(if focus { "Stop focus" } else { "Focus 25 min" }, if focus { Act::StopFocus } else { Act::Focus }).hint(key("F")),
+                it("Breathe with me", Act::Breathe),
+                it("Stretch with me", Act::Routine),
+                it("Eye gym", Act::EyeGym),
+                it("I drank water", Act::Drank).hint(format!("{} / 8", self.st.waters_today)),
+                MenuItem::sep(),
+                it("Today", Act::Today),
+            ],
+        ));
+        v.push(MenuItem::sub(
+            "Tools",
+            vec![
+                it("Clipboard magic", Act::Alchemy).hint(key("P")),
+                it("Copy text from screen", Act::Ocr).hint(key("S")),
+                it(if self.st.soul.is_empty() { "Save my train of thought" } else { "New thought orb" }, Act::Soul).hint(key("B")),
+                it("Notes", Act::Scroll).hint(key("N")),
+                MenuItem::sep(),
+                it("Stash copied file", Act::StashFile),
+                it("Tidy screenshots", Act::StashShots),
+                it("Tidy windows", Act::Tile).hint(key("T")),
+            ],
+        ));
+        v.push(MenuItem::sep());
+        let lvl = self.st.activity;
+        v.push(MenuItem::sub(
+            "Activity",
+            vec![
+                it("Chill", Act::SetActivity(0)).checked(lvl == 0),
+                it("Normal", Act::SetActivity(1)).checked(lvl == 1),
+                it("Playful", Act::SetActivity(2)).checked(lvl == 2),
+                it("Hyper", Act::SetActivity(3)).checked(lvl == 3),
+                MenuItem::sep(),
+                it("Roam the screen", Act::ToggleRoam).checked(self.st.roam),
+            ],
+        ));
+        v.push(it(if self.is_dog() { "Turn into a cat" } else { "Turn into a dog" }, Act::Transform));
+        v.push(if self.quiet() { it("Wake up", Act::Wake) } else { it("Quiet for an hour", Act::Quiet) });
+        v.push(it("Hide for 30 min", Act::Hide30));
+        if self.st.home.is_some() {
+            v.push(it("Go back to the corner", Act::Home));
+        }
+        v.push(MenuItem::sep());
+        v.push(it("Settings…", Act::Panel));
+        v.push(it("Quit Poko", Act::Quit));
+        self.menu_acts = acts;
+        v
+    }
+
+    /// The platform menu reports which leaf was picked.
+    pub fn menu_pick(&mut self, id: usize, now: f64) {
+        self.menu_shown = false;
+        if let Some(&a) = self.menu_acts.get(id) {
+            self.act(a, now);
+        }
+    }
+
+    /// Kept in sync by the platform menu (blocks the belt, bubbles, idle moves).
+    pub fn set_menu_shown(&mut self, on: bool) {
+        self.menu_shown = on;
+    }
+
+    /// Close an open menu (a hotkey or command arrived meanwhile).
+    fn close_menu(&mut self) {
+        if self.menu_shown {
+            self.menu_shown = false;
+            self.fx.push(Fx::MenuClose);
+        }
     }
 
     fn act(&mut self, a: Act, now: f64) {
@@ -3281,8 +3309,8 @@ THANK YOU ♥".into(), 3.0));
         }
         let cx = CAT_CX as f32;
         match a {
-            Act::Open(p) => {
-                self.open_menu(p, now);
+            Act::Open(_) => {
+                self.open_menu(now);
                 return;
             }
             Act::Break => self.start_break(now),
@@ -3681,6 +3709,9 @@ THANK YOU ♥".into(), 3.0));
                 self.fx.push(Fx::Tile);
             }
             Act::Soul => self.fx.push(Fx::SoulPrompt),
+            Act::PurrNoise if !crate::sound::SOUND_ENABLED => {
+                self.say("SOUNDS ARE\nCOMING SOON ♥", 2.5);
+            }
             Act::PurrNoise => {
                 self.noise_on = !self.noise_on;
                 self.noise_auto_off = 0.0;
@@ -3897,10 +3928,13 @@ THANK YOU ♥".into(), 3.0));
                 Mode::Walk => {
                     p.body = Body::Stand;
                     let fast = self.walk_speed > 1;
-                    p.walk = Some(tf * if fast { 1.8 } else { 0.9 });
+                    let ph = tf * if fast { 1.8 } else { 0.9 };
+                    p.walk = Some(ph);
                     p.facing = if self.walk_to.map(|x| x < self.win.0).unwrap_or(true) { -1 } else { 1 };
-                    p.tail_phase = tf * 0.5;
-                    p.dy = if (t / 2) % 2 == 0 { 0 } else { -1 };
+                    // tail sway and body bob ride the stride, so one walk cycle is a
+                    // small, repeating set of frames (cheap: they stay cached)
+                    p.tail_phase = ph;
+                    p.dy = if ph.rem_euclid(std::f32::consts::PI) < std::f32::consts::FRAC_PI_2 { 0 } else { -1 };
                     if fast {
                         p.eyes = Eyes::Wide;
                     }
@@ -4272,10 +4306,11 @@ THANK YOU ♥".into(), 3.0));
             p.body = Body::Stand;
             p.paws = Paws::Down;
             let fast = self.walk_speed > 3;
-            p.walk = Some(tf * if fast { 2.2 } else if self.walk_speed > 1 { 1.3 } else { 0.9 });
+            let ph = tf * if fast { 2.2 } else if self.walk_speed > 1 { 1.3 } else { 0.9 };
+            p.walk = Some(ph);
             p.facing = if self.walk_to.map(|x| x < self.win.0).unwrap_or(p.facing < 0) { -1 } else { 1 };
-            p.tail_phase = tf * 0.6;
-            p.dy = if (t / 2) % 2 == 0 { 0 } else { -1 };
+            p.tail_phase = ph;
+            p.dy = if ph.rem_euclid(std::f32::consts::PI) < std::f32::consts::FRAC_PI_2 { 0 } else { -1 };
             if fast {
                 p.eyes = Eyes::Wide;
                 p.ears = Ears::Flat;
@@ -4575,7 +4610,7 @@ THANK YOU ♥".into(), 3.0));
     }
 
     fn bubble_text(&self, now: f64) -> Option<String> {
-        if self.menu.is_some() || self.belt.is_some() {
+        if self.menu_shown || self.belt.is_some() {
             return None;
         }
         if let Some((s, until)) = &self.bubble {
@@ -4853,7 +4888,7 @@ THANK YOU ♥".into(), 3.0));
                 art::draw_text(cv, &txt, CAT_CX - w / 2, head.top - 8, b'z');
             }
         }
-        self.draw_belt(cv);
+        self.draw_belt(cv, now);
         if let Some(txt) = self.bubble_text(now) {
             let anchor = if matches!(self.fun, Fun::Hide { stage: 1, .. }) { g - 22 } else { head.top - 1 };
             // keep the bubble on screen when she's near a screen edge
@@ -4865,11 +4900,6 @@ THANK YOU ♥".into(), 3.0));
             self.bubble_rect.set(r);
         } else {
             self.bubble_rect.set((0, 0, 0, 0));
-        }
-        if let Some(m) = &self.menu {
-            let labels: Vec<String> = m.items.iter().map(|i| i.0.clone()).collect();
-            art::draw_menu(cv, &labels, MENU_RIGHT, MENU_BOTTOM, m.hover);
-            let _ = m.page;
         }
     }
 
@@ -4980,6 +5010,12 @@ THANK YOU ♥".into(), 3.0));
             _ => {}
         }
         p
+    }
+
+    /// A fresh brain for previews and tests (no files touched).
+    #[cfg(test)]
+    pub(crate) fn for_preview() -> Brain {
+        Brain::bare()
     }
 
     fn bare() -> Brain {
@@ -5662,7 +5698,8 @@ mod tests {
         b.on_ipc("say hello from the terminal!", now);
         b.on_telemetry(Snapshot { temp_c: Some(91.0), battery: Some((9, false)), rogue: Some((4242, "miner".into(), 99.0)) }, now);
         step(&mut b, 20, &mut now, &mut cv);
-        b.open_menu(Page::Main, now);
+        b.open_menu(now);
+        assert!(b.fx.iter().any(|f| matches!(f, Fx::Menu(..))));
         b.on_job(JobResult::Alchemy(crate::utils::transmute("#ff8800", 0)), now);
         b.on_job(JobResult::Prompt { text: Some("fixing auth race".into()), title: "editor".into() }, now);
         step(&mut b, 5, &mut now, &mut cv);
@@ -5674,5 +5711,219 @@ mod tests {
         }
         step(&mut b, 70, &mut now, &mut cv);
         assert!(wrap("a very long thought that needs wrapping into lines", 10, 3).lines().count() <= 3);
+    }
+}
+
+#[cfg(test)]
+mod perf {
+    use super::*;
+    /// `cargo test --release perf_render -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn perf_render() {
+        for s in [2usize, 4] {
+            let mut b = Brain::bare();
+            let mut cv = Canvas::new(W, H, s);
+            let mut now = 1_000_000.0;
+            // warm the frame cache
+            for _ in 0..400 {
+                now += 1.0 / FPS as f64;
+                b.tick(now);
+                b.render(&mut cv, now);
+            }
+            let n = 400;
+            let t0 = std::time::Instant::now();
+            for _ in 0..n {
+                now += 1.0 / FPS as f64;
+                b.tick(now);
+            }
+            let tick = t0.elapsed() / n;
+            let t0 = std::time::Instant::now();
+            for _ in 0..n {
+                b.render(&mut cv, now);
+            }
+            let render = t0.elapsed() / n;
+            b.say("HELLO THERE\nHUMAN ♥", 100.0);
+            let t0 = std::time::Instant::now();
+            for _ in 0..n {
+                b.render(&mut cv, now);
+            }
+            let bubble = t0.elapsed() / n;
+            let p = b.pose();
+            let t0 = std::time::Instant::now();
+            for _ in 0..n {
+                cv.clear();
+                cat::draw(&mut cv, &p, CAT_CX, GROUND);
+            }
+            let cat = t0.elapsed() / n;
+            eprintln!("scale {s}: tick {tick:?} render {render:?} render+bubble {bubble:?} cached cat {cat:?}");
+        }
+        // a realistic idle stretch: time moves, pointer around, frames at 8 fps
+        let mut b = Brain::bare();
+        b.rng = Rng::new(42);
+        let mut cv = Canvas::new(W, H, 2);
+        let mut now = 2_000_000.0;
+        b.pointer = Some((400, 300));
+        let m0 = cat::MISSES.load(std::sync::atomic::Ordering::Relaxed);
+        let t0 = std::time::Instant::now();
+        let ticks = FPS * 300;
+        let mut by_mode: std::collections::BTreeMap<String, (u32, u32)> = Default::default();
+        for i in 0..ticks {
+            now += 1.0 / FPS as f64;
+            b.tick(now);
+            b.cosmetics();
+            let before = cat::MISSES.load(std::sync::atomic::Ordering::Relaxed);
+            b.render(&mut cv, now);
+            let missed = cat::MISSES.load(std::sync::atomic::Ordering::Relaxed) - before;
+            let key = if b.busy() { "fun".to_string() } else { format!("{:?}", b.mode) };
+            let e = by_mode.entry(key).or_default();
+            e.0 += 1;
+            e.1 += missed as u32;
+            b.fx.clear();
+            if i % 40 == 0 {
+                b.pointer = Some((300 + (i as i32 % 700), 300));
+            }
+        }
+        let misses = cat::MISSES.load(std::sync::atomic::Ordering::Relaxed) - m0;
+        {
+            // which pose fields create the variety?
+            let mut b = Brain::bare();
+            b.rng = Rng::new(42);
+            let mut now = 3_000_000.0;
+            b.pointer = Some((400, 300));
+            let mut sets: Vec<std::collections::HashSet<String>> = vec![Default::default(); 12];
+            let mut all = std::collections::HashSet::new();
+            let mut modes = std::collections::HashMap::new();
+            for i in 0..ticks {
+                now += 1.0 / FPS as f64;
+                b.tick(now);
+                b.cosmetics();
+                b.fx.clear();
+                if i % 40 == 0 {
+                    b.pointer = Some((300 + (i as i32 % 700), 300));
+                }
+                let q = cat::quantize(&b.pose());
+                *modes.entry(format!("{:?}", b.mode)).or_insert(0) += 1;
+                all.insert(format!("{q:?}"));
+                let f = [
+                    format!("{:?}{:?}", q.body, q.facing), format!("{:?}", q.walk), format!("{:?}{:?}{:?}{:?}", q.eyes, q.mouth, q.ears, q.paws),
+                    format!("{}", q.tail_phase), format!("{}", q.tail_amp), format!("{}", q.dy), format!("{}/{}", q.head_dx, q.head_dy),
+                    format!("{}", q.breathe), format!("{}/{}", q.wiggle, q.bob), format!("{}", q.tilt), format!("{}", q.squash), format!("{}", q.chonk),
+                ];
+                for (k, v) in f.into_iter().enumerate() {
+                    sets[k].insert(v);
+                }
+            }
+            let names = ["body", "walk", "face", "tail_phase", "tail_amp", "dy", "head", "breathe", "wiggle/bob", "tilt", "squash", "chonk"];
+            let counts: Vec<String> = names.iter().zip(&sets).map(|(n, s)| format!("{n}={}", s.len())).collect();
+            eprintln!("unique poses {} | {} | modes {:?}", all.len(), counts.join(" "), modes);
+        }
+        eprintln!("5 min idle: {misses} misses / {ticks} frames, avg {:?} per tick+render", t0.elapsed() / ticks);
+        eprintln!("  (frames, misses) by mode: {by_mode:?}");
+        let p = b.pose();
+        let t0 = std::time::Instant::now();
+        let mut q = p;
+        for i in 0..50 {
+            q.tail_phase = i as f32 * 0.37;
+            q.breathe = (i % 7) as f32 * 0.1;
+            cv.clear();
+            cat::draw(&mut cv, &q, CAT_CX, GROUND);
+        }
+        eprintln!("raster miss cost ≈ {:?}", t0.elapsed() / 50);
+        // steady state: 30 simulated minutes, misses in the last 5
+        let mut b = Brain::bare();
+        b.rng = Rng::new(7);
+        let mut cv = Canvas::new(W, H, 3);
+        let mut now = 4_000_000.0;
+        let total = FPS * 60 * 30;
+        let mut last5 = 0;
+        for i in 0..total {
+            now += 1.0 / FPS as f64;
+            b.tick(now);
+            b.cosmetics();
+            if i % 40 == 0 {
+                b.pointer = Some((300 + (i as i32 % 900), 300 + (i as i32 % 200)));
+            }
+            let before = cat::MISSES.load(std::sync::atomic::Ordering::Relaxed);
+            b.render(&mut cv, now);
+            if i >= total - FPS * 300 {
+                last5 += cat::MISSES.load(std::sync::atomic::Ordering::Relaxed) - before;
+            }
+            b.fx.clear();
+        }
+        // how much of the canvas changes per frame, and why?
+        let mut prev = cv.px.clone();
+        let (mut changed, mut frames, mut bboxes) = (0usize, 0usize, Vec::new());
+        for _ in 0..200 {
+            now += 1.0 / FPS as f64;
+            b.tick(now);
+            b.cosmetics();
+            b.render(&mut cv, now);
+            b.fx.clear();
+            let (mut x0, mut y0, mut x1, mut y1, mut n) = (usize::MAX, usize::MAX, 0, 0, 0);
+            for (i, (a, c)) in prev.iter().zip(&cv.px).enumerate() {
+                if a != c {
+                    n += 1;
+                    let (x, y) = (i % cv.w, i / cv.w);
+                    x0 = x0.min(x);
+                    x1 = x1.max(x);
+                    y0 = y0.min(y);
+                    y1 = y1.max(y);
+                }
+            }
+            if n > 0 {
+                frames += 1;
+                changed += n;
+                if bboxes.len() < 12 {
+                    bboxes.push(format!("{:?} n={n} box={}x{}@{},{}", b.mode, x1 - x0 + 1, y1 - y0 + 1, x0, y0));
+                }
+            }
+            if frames == 5 {
+                // diff mask: changed px red over the frame
+                let mut rgba = crate::art::canvas_rgba(&cv, 1, Some([40, 40, 48, 255]));
+                for (i, (a, c)) in prev.iter().zip(&cv.px).enumerate() {
+                    if a != c {
+                        rgba[i * 4..i * 4 + 4].copy_from_slice(&[255, 0, 0, 255]);
+                    }
+                }
+                std::fs::write("/tmp/poko-diff.png", crate::art::png(cv.w, cv.h, &rgba)).unwrap();
+            }
+            prev.clone_from(&cv.px);
+        }
+        eprintln!("diff: {frames} changed frames, avg {} px changed of {}; {:#?}", changed / frames.max(1), cv.px.len(), bboxes);
+        eprintln!("steady state (scale 3): {last5} misses in the last 5 of 30 minutes ({} frames)", FPS * 300);
+    }
+}
+
+#[cfg(test)]
+mod panel_perf {
+    use super::*;
+    /// `cargo test --release panel_speed -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn panel_speed() {
+        let b = Brain::bare();
+        for s in [1.0f32, 2.0] {
+            let mut ui = crate::ui::Ui::new(PW, PH, s);
+            let mut st = PanelState::default();
+            for tab in 0..8 {
+                st.tab = tab;
+                st.hits.clear();
+                b.panel_render(&mut ui, &mut st, 1_000_000.0);
+                let t0 = std::time::Instant::now();
+                for _ in 0..5 {
+                    st.hits.clear();
+                    b.panel_render(&mut ui, &mut st, 1_000_000.0);
+                }
+                let real = t0.elapsed() / 5;
+                let t0 = std::time::Instant::now();
+                for _ in 0..5 {
+                    ui.begin(true);
+                    b.panel_render(&mut ui, &mut st, 1_000_000.0);
+                    ui.begin(false);
+                }
+                eprintln!("scale {s} tab {tab}: render {real:?}, dry run {:?}", t0.elapsed() / 5);
+            }
+        }
     }
 }

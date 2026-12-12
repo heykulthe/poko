@@ -8,7 +8,7 @@ use objc2::rc::{autoreleasepool, Retained};
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSBitmapImageRep, NSColor, NSDeviceRGBColorSpace,
-    NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSImage, NSImageScaling, NSImageView, NSPasteboard,
+    NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSImage, NSImageScaling, NSImageView, NSMenu, NSMenuItem, NSPasteboard,
     NSPasteboardTypeString, NSScreen, NSWindow, NSWindowButton, NSWindowCollectionBehavior, NSWindowStyleMask,
     NSWindowTitleVisibility,
 };
@@ -274,6 +274,8 @@ struct Sprite {
 
 pub struct Window {
     mtm: MainThreadMarker,
+    menu_target: Option<Retained<MenuTarget>>,
+    hand: bool,
     app: Retained<NSApplication>,
     win: Retained<NSWindow>,
     view: Retained<NSImageView>,
@@ -292,6 +294,71 @@ pub struct Window {
     bar_prev32: Vec<u32>,
     clip_count: isize,
     clip_checked: Instant,
+}
+
+// ---------------------------------------------------------- native right-click menu
+
+/// Tag of the menu item picked during the last (modal) popup, or -1.
+static MENU_PICK: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(-1);
+
+objc2::define_class!(
+    // SAFETY: NSObject has no subclassing requirements; no Drop impl.
+    #[unsafe(super(objc2_foundation::NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "PokoMenuTarget"]
+    struct MenuTarget;
+
+    impl MenuTarget {
+        #[unsafe(method(pick:))]
+        fn pick(&self, sender: &NSMenuItem) {
+            MENU_PICK.store(sender.tag(), std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+);
+
+impl MenuTarget {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(());
+        unsafe { objc2::msg_send![super(this), init] }
+    }
+}
+
+/// The menu tree as an NSMenu; leaf items carry their id as the tag.
+fn build_menu(items: &[crate::menu::MenuItem], target: &MenuTarget, mtm: MainThreadMarker) -> Retained<NSMenu> {
+    let menu = NSMenu::new(mtm);
+    menu.setAutoenablesItems(false);
+    for it in items {
+        if it.separator {
+            menu.addItem(&NSMenuItem::separatorItem(mtm));
+            continue;
+        }
+        // "⌃⌥L" hints become real key equivalents (shown the native way);
+        // other hints (countdowns, values) go after the title
+        let (title, key) = match it.hint.strip_prefix("⌃⌥") {
+            Some(k) => (it.label.clone(), if k == "Space" { " ".to_string() } else { k.to_lowercase() }),
+            None if !it.hint.is_empty() => (format!("{}  ·  {}", it.label, it.hint), String::new()),
+            None => (it.label.clone(), String::new()),
+        };
+        let action = it.id.map(|_| objc2::sel!(pick:));
+        let mi = unsafe { NSMenuItem::initWithTitle_action_keyEquivalent(NSMenuItem::alloc(mtm), &NSString::from_str(&title), action, &NSString::from_str(&key)) };
+        if !key.is_empty() {
+            mi.setKeyEquivalentModifierMask(NSEventModifierFlags::Control | NSEventModifierFlags::Option);
+        }
+        if let Some(id) = it.id {
+            mi.setTag(id as isize);
+            let obj: &objc2::runtime::AnyObject = target.as_ref();
+            unsafe { mi.setTarget(Some(obj)) };
+        }
+        mi.setEnabled(it.enabled);
+        if it.checked {
+            mi.setState(objc2_app_kit::NSControlStateValueOn);
+        }
+        if !it.children.is_empty() {
+            mi.setSubmenu(Some(&build_menu(&it.children, target, mtm)));
+        }
+        menu.addItem(&mi);
+    }
+    menu
 }
 
 fn primary_height(mtm: MainThreadMarker) -> f64 {
@@ -341,6 +408,8 @@ impl Window {
         win.orderFrontRegardless();
 
         Ok(Window {
+            menu_target: None,
+            hand: false,
             mtm,
             app,
             win,
@@ -405,6 +474,8 @@ impl Window {
                         51 => out.push(Ev::BarKey(if cmd { Key::ClearLine } else { Key::Back })),
                         126 => out.push(Ev::BarKey(Key::Up)),
                         125 => out.push(Ev::BarKey(Key::Down)),
+                        123 => out.push(Ev::BarKey(Key::Left)),
+                        124 => out.push(Ev::BarKey(Key::Right)),
                         _ if cmd && chars == "v" => out.push(Ev::BarKey(Key::Paste(String::new()))),
                         _ if cmd => {}
                         _ => {
@@ -510,7 +581,25 @@ impl Window {
                 }
             });
         }
+        crate::coalesce_motion(out);
         Ok(())
+    }
+
+    /// Sleep until an event arrives or `timeout` passes (the event stays queued
+    /// for the next poll). Input therefore wakes Poko immediately.
+    pub fn wait(&mut self, timeout: std::time::Duration, _extra: &[i32]) {
+        if timeout.is_zero() {
+            return;
+        }
+        autoreleasepool(|_| {
+            let until = NSDate::dateWithTimeIntervalSinceNow(timeout.as_secs_f64());
+            let _ = self.app.nextEventMatchingMask_untilDate_inMode_dequeue(
+                NSEventMask::Any,
+                Some(&until),
+                unsafe { NSDefaultRunLoopMode },
+                false,
+            );
+        });
     }
 
     /// Show sprite `k` (0 laser: click-through, 1 ball: grabbable) centred at a point, or hide it.
@@ -727,8 +816,6 @@ impl Window {
     }
 
     /// macOS closes Poko's menu by timeout instead of grabbing the pointer.
-    pub fn grab(&mut self, _on: bool) {}
-
     pub fn panel_scale(&self) -> f32 {
         NSScreen::mainScreen(self.mtm).map(|s| s.backingScaleFactor() as f32).unwrap_or(2.0).max(1.0)
     }
@@ -868,6 +955,40 @@ impl Window {
     }
 
     /// Global mouse position, top-left origin.
+    /// Show the menu natively at a screen point (top-left origin). Blocks until
+    /// it closes; returns the picked item's id.
+    pub fn native_menu(&mut self, items: &[crate::menu::MenuItem], at: (i32, i32)) -> Option<Option<usize>> {
+        let mtm = self.mtm;
+        let target = self.menu_target.get_or_insert_with(|| MenuTarget::new(mtm)).clone();
+        let menu = build_menu(items, &target, mtm);
+        MENU_PICK.store(-1, std::sync::atomic::Ordering::Relaxed);
+        let ph = primary_height(mtm);
+        let _ = menu.popUpMenuPositioningItem_atLocation_inView(None, NSPoint::new(at.0 as f64, ph - at.1 as f64), None);
+        let v = MENU_PICK.load(std::sync::atomic::Ordering::Relaxed);
+        Some((v >= 0).then_some(v as usize))
+    }
+
+    pub fn menu_scale(&self) -> f32 {
+        1.0
+    }
+
+    /// Native menus draw themselves.
+    pub fn menu_sync(&mut self, _levels: &[crate::menu::Level]) {}
+
+    pub fn menu_close(&mut self) {}
+
+    /// Pointing-hand cursor over clickable things (her toy belt).
+    pub fn set_hand(&mut self, on: bool) {
+        if on != self.hand {
+            self.hand = on;
+            if on {
+                objc2_app_kit::NSCursor::pointingHandCursor().set();
+            } else {
+                objc2_app_kit::NSCursor::arrowCursor().set();
+            }
+        }
+    }
+
     pub fn pointer(&mut self) -> Option<(i32, i32)> {
         let ph = primary_height(self.mtm);
         let m = NSEvent::mouseLocation();

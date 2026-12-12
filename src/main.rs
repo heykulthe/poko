@@ -2,6 +2,7 @@
 //! your screen and pesters you into taking breaks.
 
 mod art;
+mod menu;
 mod brain;
 mod cat;
 mod sound;
@@ -43,6 +44,32 @@ pub enum Ev {
     BarKey(brain::Key),
     /// you copied some text
     Clip(String),
+    /// the popup menu (screen coordinates) while it is open
+    MenuMotion { rx: i32, ry: i32 },
+    MenuDown { rx: i32, ry: i32 },
+    MenuUp { rx: i32, ry: i32 },
+    MenuKey(brain::Key),
+}
+
+/// Only the latest pointer position matters: drop a motion event when the very
+/// next event is a motion of the same kind (same window).
+pub fn coalesce_motion(evs: &mut Vec<Ev>) {
+    let kind = |e: &Ev| match e {
+        Ev::Motion { .. } => 1,
+        Ev::PanelMotion { .. } => 2,
+        Ev::ToyMotion { .. } => 3,
+        Ev::MenuMotion { .. } => 4,
+        _ => 0,
+    };
+    let mut i = 0;
+    while i + 1 < evs.len() {
+        let k = kind(&evs[i]);
+        if k != 0 && k == kind(&evs[i + 1]) {
+            evs.remove(i);
+        } else {
+            i += 1;
+        }
+    }
 }
 
 /// Pick a pixel size from the usable screen height: 1080p -> 4, 1440p -> 5...
@@ -228,6 +255,75 @@ fn cli(args: &[String]) -> Option<i32> {
     }
 }
 
+/// POKO_PROF=1: where the main loop spends its time, printed every 10 s.
+struct Prof {
+    on: bool,
+    t: [Duration; 13],
+    last: Instant,
+    cpu0: f64,
+}
+const PROF_NAMES: [&str; 13] = ["tick", "render", "present", "platforms", "telemetry", "pointer", "physics", "panel", "music", "idle", "active-win", "events", "wait"];
+impl Prof {
+    fn report(&mut self) {
+        if !self.on || self.last.elapsed() < Duration::from_secs(10) {
+            return;
+        }
+        let wall = self.last.elapsed().as_secs_f64();
+        let cpu = proc_cpu_secs();
+        let mut line = format!("prof: cpu {:.2}% |", (cpu - self.cpu0) / wall * 100.0);
+        for (i, n) in PROF_NAMES.iter().enumerate() {
+            if n != &"wait" {
+                line += &format!(" {n} {:.2}%", self.t[i].as_secs_f64() / wall * 100.0);
+            }
+        }
+        eprintln!("{line}");
+        self.t = [Duration::ZERO; 13];
+        self.last = Instant::now();
+        self.cpu0 = cpu;
+    }
+}
+fn proc_cpu_secs() -> f64 {
+    // nanoseconds on-CPU, summed over all threads
+    let mut total = 0.0;
+    if let Ok(rd) = std::fs::read_dir("/proc/self/task") {
+        for t in rd.flatten() {
+            let s = std::fs::read_to_string(t.path().join("schedstat")).unwrap_or_default();
+            total += s.split(' ').next().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0) / 1e9;
+        }
+    }
+    total
+}
+macro_rules! prof {
+    ($p:expr, $i:expr, $e:expr) => {{
+        if $p.on {
+            let t0 = Instant::now();
+            let r = $e;
+            $p.t[$i] += t0.elapsed();
+            r
+        } else {
+            $e
+        }
+    }};
+}
+
+/// Apply what a popup-menu interaction did.
+fn menu_result(out: menu::MenuOut, popup: &mut Option<menu::Popup>, dirty: &mut bool, brain: &mut Brain, win: &mut Window, now: f64) {
+    match out {
+        menu::MenuOut::None => {}
+        menu::MenuOut::Changed => *dirty = true,
+        menu::MenuOut::Pick(id) => {
+            *popup = None;
+            win.menu_close();
+            brain.menu_pick(id, now);
+        }
+        menu::MenuOut::Close => {
+            *popup = None;
+            win.menu_close();
+            brain.set_menu_shown(false);
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(code) = cli(&args) {
@@ -318,7 +414,13 @@ fn main() {
     let mut panel_ui: Option<ui::Ui> = None;
     let mut panel_st = brain::PanelState::default();
     let mut panel_dirty = false;
-    let mut grabbed = false;
+    let mut panel_check = false;
+    let mut panel_sig = 0u64;
+    // POKO_TRACE=1: log how long input takes to reach the screen
+    let trace = std::env::var_os("POKO_TRACE").is_some();
+    let mut pf = Prof { on: std::env::var_os("POKO_PROF").is_some(), t: [Duration::ZERO; 13], last: Instant::now(), cpu0: proc_cpu_secs() };
+    let mut popup: Option<menu::Popup> = None;
+    let mut popup_dirty = false;
     let render_every = Duration::from_millis(62);
     let mut next_render = Instant::now();
     let mut last_tick_at = Instant::now();
@@ -338,12 +440,17 @@ fn main() {
 
     loop {
         evs.clear();
-        if let Err(e) = win.poll(&mut evs) {
+        if let Err(e) = prof!(pf, 11, win.poll(&mut evs)) {
             eprintln!("poko: {e}");
             break;
         }
         let now = now_secs();
         let s = s_live.max(1);
+        brain.touch(now);
+        let sig0 = brain.ui_sig();
+        let had_input = !evs.is_empty();
+        let input_at = Instant::now();
+        let mut menu_input = false;
         for ev in evs.drain(..) {
             match ev {
                 Ev::Down { btn, x, y, rx, ry } => {
@@ -368,8 +475,12 @@ fn main() {
                 }
                 Ev::PanelMotion { x, y } => {
                     let ps = panel_ui.as_ref().map(|u| u.s).unwrap_or(1.0);
-                    panel_st.hover = (x as f32 / ps, y as f32 / ps);
-                    panel_dirty = true;
+                    let pos = (x as f32 / ps, y as f32 / ps);
+                    // a full panel redraw is ~5-17 ms: only when the hovered control changes
+                    if panel_st.target_at(pos) != panel_st.target_at(panel_st.hover) {
+                        panel_dirty = true;
+                    }
+                    panel_st.hover = pos;
                 }
                 Ev::PanelScroll { up } => {
                     panel_st.scroll = if up { panel_st.scroll.saturating_sub(1) } else { (panel_st.scroll + 1).min(200) };
@@ -387,6 +498,22 @@ fn main() {
                     bar_dirty = true;
                 }
                 Ev::Clip(t) => brain.on_clip(t, now),
+                Ev::MenuMotion { rx, ry } | Ev::MenuDown { rx, ry } | Ev::MenuUp { rx, ry } if popup.is_some() => {
+                    menu_input = true;
+                    let p = popup.as_mut().unwrap();
+                    let out = match ev {
+                        Ev::MenuMotion { .. } => p.motion(rx, ry),
+                        Ev::MenuDown { .. } => p.down(rx, ry),
+                        _ => p.up(rx, ry, now),
+                    };
+                    menu_result(out, &mut popup, &mut popup_dirty, &mut brain, &mut win, now);
+                }
+                Ev::MenuKey(k) if popup.is_some() => {
+                    menu_input = true;
+                    let out = popup.as_mut().unwrap().key(&k);
+                    menu_result(out, &mut popup, &mut popup_dirty, &mut brain, &mut win, now);
+                }
+                Ev::MenuMotion { .. } | Ev::MenuDown { .. } | Ev::MenuUp { .. } | Ev::MenuKey(_) => {}
             }
         }
         // local IPC (poko watch / poko say)
@@ -404,6 +531,9 @@ fn main() {
             brain.on_job(r, now);
         }
 
+        win.set_hand(brain.hand_cursor());
+        // hover/click feedback shows up right away, not on the next tick
+        let ui_changed = had_input && brain.ui_sig() != sig0;
         let mut quit = false;
         let mut drawn = false;
         if Instant::now() >= next_tick {
@@ -411,40 +541,49 @@ fn main() {
             if Instant::now() > next_tick + frame * 4 {
                 next_tick = Instant::now() + frame; // we were asleep (suspend), don't fast-forward
             }
-            brain.pointer = win.pointer();
-            brain.tick(now);
+            brain.pointer = prof!(pf, 5, win.pointer());
+            prof!(pf, 0, brain.tick(now));
             brain.cosmetics();
             last_tick_at = Instant::now();
             brain.frac = 0.0;
             ticks += 1;
             // asleep: redraw every other tick
             if brain.render_rate() >= 8 || ticks % 2 == 0 {
-                brain.render(&mut cv, now);
+                prof!(pf, 1, brain.render(&mut cv, now));
                 drawn = true;
             }
             next_render = Instant::now() + render_every;
-            // the panel refreshes every 2 s (or instantly on input)
+            // every 2 s, check (cheaply, by a dry run) whether the panel content changed
             if ticks % 16 == 0 {
-                panel_dirty = true;
+                panel_check = true;
             }
-        } else if Instant::now() >= next_render && brain.render_rate() > 8 {
+        } else if ui_changed || (Instant::now() >= next_render && brain.render_rate() > 8) {
             // in-between frame: tails and particles move smoothly at 16 fps while she's active
             next_render = Instant::now() + render_every;
             brain.frac = (last_tick_at.elapsed().as_secs_f32() / frame.as_secs_f32()).min(0.95);
-            brain.render(&mut cv, now);
+            prof!(pf, 1, brain.render(&mut cv, now));
             drawn = true;
         }
+        if drawn && brain.belt_animating(now) {
+            next_render = Instant::now() + Duration::from_millis(16);
+        }
         if let Some(pui) = panel_ui.as_mut() {
+            if panel_check && !panel_dirty {
+                pui.begin(true);
+                prof!(pf, 7, brain.panel_render(pui, &mut panel_st, now));
+                pui.begin(false);
+                panel_dirty = pui.sig != panel_sig;
+            }
+            panel_check = false;
             if panel_dirty {
                 panel_dirty = false;
+                pui.begin(true);
                 brain.panel_render(pui, &mut panel_st, now);
-                win.present_panel(pui);
+                panel_sig = pui.sig;
+                pui.begin(false);
+                prof!(pf, 7, brain.panel_render(pui, &mut panel_st, now));
+                prof!(pf, 7, win.present_panel(pui));
             }
-        }
-        // while the little menu is open, a click anywhere closes it
-        if brain.menu_open() != grabbed {
-            grabbed = brain.menu_open();
-            win.grab(grabbed);
         }
         let fxs: Vec<Fx> = brain.fx.drain(..).collect();
         for fx in fxs {
@@ -512,6 +651,30 @@ fn main() {
                     laser_t = u64::MAX;
                     ball_key = (i32::MIN, false);
                 }
+                Fx::Menu(items, x, y) => {
+                    win.menu_close();
+                    popup = None;
+                    match win.native_menu(&items, (x, y)) {
+                        // macOS: a native menu that has already been used (or dismissed)
+                        Some(pick) => {
+                            brain.set_menu_shown(false);
+                            if let Some(id) = pick {
+                                brain.menu_pick(id, now_secs());
+                            }
+                        }
+                        None => {
+                            let p = menu::Popup::new(items, (x, y), win.work_area(), win.menu_scale(), now);
+                            popup = Some(p);
+                            popup_dirty = true;
+                            brain.set_menu_shown(true);
+                        }
+                    }
+                }
+                Fx::MenuClose => {
+                    popup = None;
+                    win.menu_close();
+                    brain.set_menu_shown(false);
+                }
                 Fx::Copy(t) => {
                     #[cfg(target_os = "linux")]
                     win.set_clipboard(&t);
@@ -520,11 +683,21 @@ fn main() {
                 }
             }
         }
+        if popup_dirty {
+            popup_dirty = false;
+            if let Some(p) = popup.as_mut() {
+                p.render();
+                win.menu_sync(&p.levels);
+                if trace {
+                    eprintln!("trace: {} -> menu pixels {:.1} ms", if menu_input { "menu input" } else { "menu open" }, input_at.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+        }
         // flight, ball and laser run on real time, every frame
         if brain.lively() {
-            brain.pointer = win.pointer();
+            brain.pointer = prof!(pf, 5, win.pointer());
         }
-        brain.physics(now);
+        prof!(pf, 6, brain.physics(now));
         for fx in brain.fx.drain(..).collect::<Vec<_>>() {
             if let Fx::Move(x, y) = fx {
                 target = (x, y);
@@ -588,7 +761,7 @@ fn main() {
         let plat_every = if brain.on_window() { 400 } else { 2000 };
         if brain.st.roam && last_plats.elapsed() >= Duration::from_millis(plat_every) {
             last_plats = Instant::now();
-            let p = win.platforms();
+            let p = prof!(pf, 3, win.platforms());
             brain.set_platforms(p);
         }
 
@@ -606,7 +779,10 @@ fn main() {
             win.move_to(shown.0, shown.1);
         }
         if visible && (drawn || moving || win.needs_repaint()) {
-            win.present(&cv);
+            prof!(pf, 2, win.present(&cv));
+            if trace && ui_changed {
+                eprintln!("trace: input -> pet pixels {:.1} ms (sig {:x})", input_at.elapsed().as_secs_f64() * 1000.0, brain.ui_sig());
+            }
         }
         if visible {
             win.hover_update(&cv);
@@ -615,7 +791,7 @@ fn main() {
             break;
         }
 
-        if last_raise.elapsed() >= Duration::from_secs(10) && !brain.dragging() && visible && !grabbed {
+        if last_raise.elapsed() >= Duration::from_secs(10) && !brain.dragging() && visible && popup.is_none() {
             last_raise = Instant::now();
             win.raise();
             sounds.reap();
@@ -626,7 +802,7 @@ fn main() {
         }
         if last_win.elapsed() >= Duration::from_secs(5) {
             last_win = Instant::now();
-            let aw = win.active_window();
+            let aw = prof!(pf, 10, win.active_window());
             if let Some(w) = &aw {
                 brain.on_title(&w.4, now);
             }
@@ -634,16 +810,16 @@ fn main() {
         }
         if telemetry_on && last_tele.elapsed() >= Duration::from_secs(10) {
             last_tele = Instant::now();
-            let snap = tele.poll(now);
+            let snap = prof!(pf, 4, tele.poll(now));
             brain.on_telemetry(snap, now);
         }
         if last_music.elapsed() >= Duration::from_secs(20) {
             last_music = Instant::now();
-            brain.music = utils::music_playing();
+            brain.music = prof!(pf, 8, utils::music_playing());
         }
         if brain.cfg.idle_detection && last_idle.elapsed() >= Duration::from_secs(15) {
             last_idle = Instant::now();
-            if let Some(idle) = win.idle_secs() {
+            if let Some(idle) = prof!(pf, 9, win.idle_secs()) {
                 brain.set_idle(idle, now);
             }
         }
@@ -654,17 +830,30 @@ fn main() {
 
         // Adaptive pacing: 60 fps while gliding/dragging, ~30 Hz input polling
         // otherwise, and long naps while Poko herself is asleep.
-        let wake = if brain.render_rate() > 8 { next_tick.min(next_render) } else { next_tick };
+        let fast = brain.render_rate() > 8 || brain.belt_animating(now_secs());
+        let wake = if fast { next_tick.min(next_render) } else { next_tick };
         let until = wake.saturating_duration_since(Instant::now());
-        // input still arrives promptly: X queues events, and we wake for every tick.
+        // Block until input arrives (window events or a `poko …` command on the
+        // socket) or the next deadline, so clicks and hovers are handled at once.
         let cap = if moving || brain.dragging() || brain.lively() {
             Duration::from_millis(16)
-        } else if brain.menu_open() || panel_ui.is_some() || bar_ui.is_some() {
-            Duration::from_millis(33)
+        } else if bar_ui.is_some() {
+            Duration::from_millis(250)
         } else {
-            Duration::from_millis(125)
+            Duration::from_secs(1)
         };
-        std::thread::sleep(until.min(cap));
+        {
+            use std::os::fd::AsRawFd;
+            prof!(pf, 12, win.wait(until.min(cap), &[listener.as_raw_fd()]));
+            #[cfg(target_os = "linux")]
+            if pf.on && pf.last.elapsed() >= Duration::from_secs(10) {
+                eprintln!("prof: {} presents, {} px/present uploaded, {} expose events", win.presents, win.uploaded / win.presents.max(1), win.exposes);
+                win.exposes = 0;
+                win.presents = 0;
+                win.uploaded = 0;
+            }
+            pf.report();
+        }
     }
     if dimmed {
         win.set_dim(false);

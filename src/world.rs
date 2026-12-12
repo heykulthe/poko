@@ -74,13 +74,18 @@ pub(super) const BELT: [(Toy, &str); 7] = [
 ];
 
 pub(super) struct Belt {
-    pub opened: u64,
+    /// when it popped open (seconds), for the grow animation
+    pub opened: f64,
     pub hover: Option<usize>,
     pub last_inside: f64,
 }
 
 const BELT_R: f32 = 6.2;
 const BELT_GAP: f32 = 14.5;
+/// hover this long before the belt pops up
+const BELT_DELAY: f64 = 0.2;
+/// the pop-up grow animation
+const BELT_GROW: f64 = 0.14;
 
 impl Brain {
     // ------------------------------------------------------------ geometry
@@ -430,7 +435,7 @@ impl Brain {
                 }
             }
         }
-        if self.follow && self.nav.is_none() && !self.busy() && self.menu.is_none() {
+        if self.follow && self.nav.is_none() && !self.busy() && !self.menu_shown {
             if let Some((px, py)) = self.pointer {
                 let p = self.plat_below(px, py);
                 let far = (px - fx).abs() > 70 * self.scale || p.y != cur.y;
@@ -786,13 +791,13 @@ impl Brain {
             cat || belt
         };
         let p = self.pointer.map(|(px, py)| ((px - self.win.0) as f32 / s as f32, (py - self.win.1) as f32 / s as f32));
-        let blocked = self.drag.is_some() || self.menu.is_some() || self.air.is_some() || self.bar.is_some() || self.hidden_until > 0.0;
+        let blocked = self.drag.is_some() || self.menu_shown || self.air.is_some() || self.bar.is_some() || self.hidden_until > 0.0;
         let over = !blocked && p.map(|(x, y)| inside(self, x, y)).unwrap_or(false);
         if over {
             if self.belt.is_none() {
                 let since = *self.hover_since.get_or_insert(now);
-                if now - since >= 0.45 {
-                    self.belt = Some(Belt { opened: self.t, hover: None, last_inside: now });
+                if now - since >= BELT_DELAY {
+                    self.belt = Some(Belt { opened: now, hover: None, last_inside: now });
                     self.sound(Snd::Pop);
                 }
             }
@@ -826,9 +831,21 @@ impl Brain {
         }
     }
 
-    pub(super) fn draw_belt(&self, cv: &mut Canvas) {
+    /// The pointer is over one of her toy buttons.
+    pub fn hand_cursor(&self) -> bool {
+        self.belt.as_ref().map(|b| b.hover.is_some()).unwrap_or(false)
+    }
+
+    /// True while the belt is mid-animation (render at full frame rate then).
+    pub fn belt_animating(&self, now: f64) -> bool {
+        self.belt.as_ref().map(|b| now - b.opened < BELT_GROW + 0.02).unwrap_or(false)
+    }
+
+    pub(super) fn draw_belt(&self, cv: &mut Canvas, now: f64) {
         let Some(b) = &self.belt else { return };
-        let grow = ((self.t.saturating_sub(b.opened)) as f32 / 2.0).min(1.0);
+        // ease-out-back: pops slightly past full size, then settles
+        let k = ((now - b.opened) / BELT_GROW).clamp(0.0, 1.0) as f32;
+        let grow = 1.0 + 2.2 * (k - 1.0).powi(3) + 1.2 * (k - 1.0).powi(2);
         for (i, &(x, y)) in self.belt_slots().iter().enumerate() {
             let r = BELT_R * (0.4 + 0.6 * grow);
             let hov = b.hover == Some(i);

@@ -47,6 +47,12 @@ impl Default for PanelState {
 }
 
 impl PanelState {
+    /// Which hit-target (from the last render) is under a point: hover only
+    /// needs a redraw when this changes.
+    pub fn target_at(&self, (x, y): (f32, f32)) -> Option<usize> {
+        self.hits.iter().rposition(|(r, _)| x >= r.0 && y >= r.1 && x < r.0 + r.2 && y < r.1 + r.3)
+    }
+
     fn hit(&mut self, r: (f32, f32, f32, f32), h: Hit) -> bool {
         self.hits.push((r, h));
         let (x, y) = self.hover;
@@ -128,7 +134,7 @@ fn tile(ui: &mut Ui, st: &mut PanelState, x: f32, y: f32, w: f32, t: &(&str, Str
     ui.text(sub, x + 49.0, y + 30.0, 11.0, Weight::Regular, SEC);
 }
 
-fn titlecase(s: &str) -> String {
+pub(super) fn titlecase(s: &str) -> String {
     let lower = s.to_lowercase();
     let mut out = String::new();
     let mut first = true;
@@ -439,11 +445,15 @@ impl Brain {
             ("Stretch", "8 moves, she leads".into(), "spark", 0xff9500, Act::Routine),
             ("Eye gym", "Follow her with your eyes".into(), "eye", 0x5856d6, Act::EyeGym),
             ("I drank water", format!("{} / 8 today", self.st.waters_today), "drop", 0x32ade6, Act::Drank),
-            (if self.noise_on { "Stop noise" } else { "Focus noise" }, if self.noise_on { "Playing" } else { "Rain & brown noise" }.into(), "music", 0xaf52de, Act::PurrNoise),
             ("Today", "Breaks, water, focus".into(), "home", 0x007aff, Act::Today),
             ("Take a break", "Right now".into(), "moon", 0x30b0c7, Act::Break),
             ("Try the break hex", "See the full nag".into(), "bolt", 0x8e8e93, Act::Sabotage),
         ];
+        let mut items = items;
+        if crate::sound::SOUND_ENABLED {
+            let noise = (if self.noise_on { "Stop noise" } else { "Focus noise" }, if self.noise_on { "Playing" } else { "Rain & brown noise" }.into(), "music", 0xaf52de, Act::PurrNoise);
+            items.insert(5, noise);
+        }
         Self::grid(ui, st, 84.0, &items);
     }
 
@@ -547,7 +557,7 @@ impl Brain {
     }
 
     fn page_settings(&self, ui: &mut Ui, st: &mut PanelState) {
-        let rows: [(&str, &str, bool, Act); 6] = [
+        let mut rows: Vec<(&str, &str, bool, Act)> = vec![
             ("Sounds", "Meows, purrs and barks", self.st.sound, Act::Sound),
             ("Notifications", "Desktop banners for breaks", self.cfg.notifications, Act::ToggleNotify),
             ("20-20-20 eye breaks", "Look far away every 20 minutes", self.eye_breaks_on(), Act::EyeBreaks),
@@ -555,6 +565,9 @@ impl Brain {
             ("Break hex", "Dim the screen if you ignore breaks", self.cfg.sabotage, Act::ToggleSabotage),
             ("Snow in winter", "A few flakes around Poko", self.st.snow, Act::Snow),
         ];
+        if !crate::sound::SOUND_ENABLED {
+            rows.remove(0);
+        }
         card(ui, CX, 84.0, CW, rows.len() as f32 * 44.0);
         for (i, (t, d, on, a)) in rows.iter().enumerate() {
             let y = 84.0 + i as f32 * 44.0;
@@ -624,7 +637,7 @@ impl Brain {
                 true
             }
             Some(Hit::Do(a)) => {
-                self.menu = None;
+                self.close_menu();
                 self.act(a, now);
                 true
             }

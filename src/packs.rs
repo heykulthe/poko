@@ -159,7 +159,7 @@ pub fn cloth(pack: u8, g: u8, paw: bool, white: bool, x: f32, y: f32, tone: u8) 
             } else if lk.low == Low::Robe {
                 hem(pack, y).or(Some(base))
             } else {
-                Some(if tone >= 2 { pb(pack, 4) } else { pb(pack, 4) })
+                Some(pb(pack, 4))
             }
         }
         _ => None,

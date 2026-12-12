@@ -326,6 +326,9 @@ impl Brain {
             if p.live.trim().is_empty() { Face::Thinking } else { Face::Talking }
         } else if p.chat.back().map(|m| m.poko && now - m.at < 10.0).unwrap_or(false) {
             p.mood
+        } else if matches!(self.mode, Mode::Purr | Mode::SlowBlink | Mode::Knead) {
+            // being petted / showing love
+            Face::Love
         } else if self.mode == Mode::Sleep || self.mode == Mode::Doze {
             Face::Sleepy
         } else {
@@ -503,7 +506,7 @@ impl Brain {
             "She'll follow your cursor until you say “stay”".into()
         } else if t.split_whitespace().count() <= 2 && (has("come") || has("here")) {
             "She'll come to your cursor".into()
-        } else if self.powers.ai.resolved().is_some() {
+        } else if self.resolved_brain().is_some() {
             format!("Ask Poko ({})", self.brain_label())
         } else {
             "Press ↵ and she'll do her best".into()
@@ -700,7 +703,10 @@ impl Brain {
         if let Some(x) = side {
             self.follow = false;
             self.stay_until = now + 10.0 * 60.0;
-            if self.busy() {
+            // an errand ends the game outright (else a loose ball pulls her back)
+            if self.playing() {
+                self.stop_games(now);
+            } else if self.busy() {
                 self.end_fun();
             }
             let p = if any(&["up", "top", "window"]) { self.plats.iter().min_by_key(|p| p.y).copied().unwrap_or(floor) } else { floor };
@@ -1041,7 +1047,12 @@ impl Brain {
                 self.gain(1.0);
             }
             BubbleAct::Note(n) => self.remember(&n, now),
-            BubbleAct::AgentOk(_) => self.agent_confirm(true),
+            BubbleAct::AgentOk(id) => {
+                // only the question that's still waiting (not a stale bubble)
+                if self.powers.confirm.as_ref().map(|c| c.0) == Some(id) {
+                    self.agent_confirm(true);
+                }
+            }
             BubbleAct::AgentMore => self.agent_more(),
         }
     }

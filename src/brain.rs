@@ -104,6 +104,8 @@ pub enum Fx {
     /// show the right-click menu at a screen point
     Menu(Vec<MenuItem>, i32, i32),
     MenuClose,
+    /// answer a `poko mcp` confirmation (its id, ✓?)
+    ConfirmReply(u64, bool),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -814,8 +816,6 @@ impl Brain {
             16
         } else if self.mode == Mode::Sleep && self.parts.is_empty() {
             4
-        } else if self.mode == Mode::Sleep {
-            8
         } else {
             8
         }
@@ -852,7 +852,7 @@ impl Brain {
 
     fn confetti(&mut self, n: usize) {
         for _ in 0..n {
-            let c = [b'M', b'B', b'Y', b'F', b'U', b'R'][(self.rng.next() % 6) as usize];
+            let c = b"MBYFUR"[(self.rng.next() % 6) as usize];
             let x = CAT_CX as f32 + self.rng.range(-30.0, 30.0);
             let vx = self.rng.range(-0.6, 0.6);
             let vy = self.rng.range(-2.0, -0.6);
@@ -884,6 +884,12 @@ impl Brain {
             || self.ball.is_some()
             || self.yarn
             || self.toy_until > self.now
+    }
+
+    /// Her face as a notification icon (written to the cache once per look).
+    pub fn notify_icon(&self) -> Option<std::path::PathBuf> {
+        let p = self.pose();
+        crate::pfp::icon_file(crate::pfp::Face::Happy, 128, p.wear, p.pack)
     }
 
     /// She's carrying your cursor (the platform hides it and blocks clicks).
@@ -1160,7 +1166,7 @@ impl Brain {
         };
         self.fx.push(Fx::Move(self.win.0, self.win.1));
         for _ in 0..8 {
-            let a = self.rng.range(0.0, 6.28);
+            let a = self.rng.range(0.0, std::f32::consts::TAU);
             self.emit_v(PK::Glyph(b'B'), CAT_CX as f32 + a.cos() * 22.0, (GROUND - 22) as f32 + a.sin() * 18.0, 0.0, -0.3, 12);
         }
     }
@@ -2402,7 +2408,7 @@ THANK YOU ♥".into(), 3.0));
             }
             Fun::Bath { start } => {
                 let el = now - *start;
-                if el < 5.0 && self.t % 1 == 0 {
+                if el < 5.0 {
                     for _ in 0..2 {
                         let x = cx + self.rng.range(-18.0, 18.0);
                         self.emit_v(PK::Drop, x, (GROUND - 70) as f32, 0.0, 2.2, 16);
@@ -2436,7 +2442,7 @@ THANK YOU ♥".into(), 3.0));
             }
             Fun::Rift { corner, until, hits, cycles } => {
                 if self.t % 3 == 0 {
-                    let a = self.rng.range(0.0, 6.28);
+                    let a = self.rng.range(0.0, std::f32::consts::TAU);
                     self.emit_v(PK::Glyph(b'U'), cx + a.cos() * 24.0, (GROUND - 22) as f32 + a.sin() * 20.0, 0.0, 0.0, 6);
                 }
                 if now >= *until {
@@ -2472,7 +2478,7 @@ THANK YOU ♥".into(), 3.0));
             }
             Fun::Slash { start, next_kidnap } => {
                 let el = now - *start;
-                if el < 1.2 && self.t % 1 == 0 {
+                if el < 1.2 {
                     for _ in 0..3 {
                         let k = self.rng.range(0.0, 1.0);
                         self.emit_v(PK::Glyph(b'w'), 8.0 + k * 100.0, 10.0 + k * 80.0, 0.0, 0.0, 6);
@@ -2776,6 +2782,28 @@ THANK YOU ♥".into(), 3.0));
                 self.command(txt.trim(), now);
             }
             ("chat", _) => self.toggle_bar(now),
+            ("petact", _) => {
+                // a pet action from `poko mcp` (Claude Code using her tools)
+                let rest = rest.trim();
+                let act = match b {
+                    "remind" => {
+                        let (secs, what) = rest.split_once(' ').unwrap_or((rest, ""));
+                        Some(crate::agent::PetAct::Remind { in_secs: secs.parse().unwrap_or(600.0), what: what.to_string() })
+                    }
+                    "remember" => Some(crate::agent::PetAct::Remember(rest.to_string())),
+                    "forget" => Some(crate::agent::PetAct::Forget(rest.to_string())),
+                    "notify" => Some(crate::agent::PetAct::Notify(rest.to_string())),
+                    "animate" => Some(crate::agent::PetAct::Animate(rest.to_string())),
+                    _ => None,
+                };
+                if let Some(a) = act {
+                    self.on_agent(crate::agent::AgentEv::Pet(a), now);
+                }
+            }
+            ("status", _) => {
+                let txt = format!("{b} {rest}");
+                self.on_agent(crate::agent::AgentEv::Status(txt.trim().to_string()), now);
+            }
             ("ask", _) => {
                 let txt = format!("{b} {rest}");
                 self.ask(txt.trim(), now);
@@ -2879,12 +2907,10 @@ THANK YOU ♥".into(), 3.0));
             let x = cx + self.rng.range(-8.0, 8.0);
             self.emit_v(PK::Drop, x, (GROUND - 58) as f32, 0.0, 1.2, 10);
         }
-        if art::coat() == 3 && matches!(self.mode, Mode::Walk) || (art::coat() == 3 && matches!(self.fun, Fun::Zoomies { .. } | Fun::Laser { .. })) {
-            if self.t % 2 == 0 {
-                let g = if self.rng.chance(0.5) { b'0' } else { b'1' };
-                let x = cx + self.rng.range(-14.0, 14.0);
-                self.emit_v(PK::Glyph(g), x, (GROUND - 10) as f32, 0.0, -0.4, 10);
-            }
+        if art::coat() == 3 && (matches!(self.mode, Mode::Walk) || matches!(self.fun, Fun::Zoomies { .. } | Fun::Laser { .. })) && self.t % 2 == 0 {
+            let g = if self.rng.chance(0.5) { b'0' } else { b'1' };
+            let x = cx + self.rng.range(-14.0, 14.0);
+            self.emit_v(PK::Glyph(g), x, (GROUND - 10) as f32, 0.0, -0.4, 10);
         }
     }
 
@@ -3383,7 +3409,8 @@ THANK YOU ♥".into(), 3.0));
             v.push(it("Take a break now", Act::Break).hint(format!("in {m} min")));
         }
         v.push(MenuItem::sep());
-        v.push(it("Ask Poko…", Act::TalkBar).hint(key("Space")));
+        let chat_key = crate::keys::Shortcut::parse(&self.cfg.chat_key).map(|k| k.label()).unwrap_or_else(|| key("Space"));
+        v.push(it("Ask Poko…", Act::TalkBar).hint(chat_key));
         let mut powers: Vec<MenuItem> = Vec::new();
         if self.agent_busy() {
             powers.push(it("Stop what you're doing", Act::AgentStop));
@@ -3573,10 +3600,7 @@ THANK YOU ♥".into(), 3.0));
         }
         let cx = CAT_CX as f32;
         match a {
-            Act::Open(_) => {
-                self.open_menu(now);
-                return;
-            }
+            Act::Open(_) => self.open_menu(now),
             Act::Ask(i) => self.ask_preset(i as usize, now),
             Act::AgentStop => self.agent_stop(),
             Act::AgentUndo => self.agent_undo(),
@@ -3980,12 +4004,11 @@ THANK YOU ♥".into(), 3.0));
                 // she already knows what you copied (no clipboard tool needed)
                 match self.clip_hist.front().cloned() {
                     Some(c) => {
-                        let r = crate::utils::transmute(&c, self.tz_offset).map(|a| {
+                        let r = crate::utils::transmute(&c, self.tz_offset).inspect(|a| {
                             if a.write_back {
                                 self.last_set_clip = a.output.clone();
                                 self.fx.push(Fx::Copy(a.output.clone()));
                             }
-                            a
                         });
                         self.on_job(JobResult::Alchemy(r), now);
                     }
@@ -4866,7 +4889,7 @@ THANK YOU ♥".into(), 3.0));
             Fun::Slash { start, .. } => {
                 if self.now - start < 1.5 {
                     p.body = Body::StandUp;
-                    p.bob = ((t / 1) % 2) as f32;
+                    p.bob = (t % 2) as f32;
                     p.eyes = Eyes::Angry;
                     p.mouth = Mouth::Hiss;
                 } else {
@@ -5024,7 +5047,7 @@ THANK YOU ♥".into(), 3.0));
             cat::stamp(cv, fr, gx, g - 8, false);
             if *hp > 0 && self.t % 4 < 3 {
                 for a in 0..16 {
-                    let ang = a as f32 / 16.0 * 6.283;
+                    let ang = a as f32 / 16.0 * std::f32::consts::TAU;
                     cv.set(gx + 4 + (ang.cos() * 7.0) as i32, g - 5 + (ang.sin() * 6.0) as i32, b'B');
                 }
             }
@@ -5050,11 +5073,9 @@ THANK YOU ♥".into(), 3.0));
                 cv.set(CAT_CX + (a.cos() * 20.0) as i32 + 1, g - 24 + (a.sin() * 8.0) as i32, b'B');
             }
         }
-        if !self.st.soul.is_empty() || self.soul_pop > 0 {
-            if !self.st.soul.is_empty() {
-                let (ox, oy) = soul_pos(self.t);
-                cat::stamp(cv, ORB, ox - 2, oy - 2, false);
-            }
+        if !self.st.soul.is_empty() {
+            let (ox, oy) = soul_pos(self.t);
+            cat::stamp(cv, ORB, ox - 2, oy - 2, false);
         }
         if self.rage_until > now {
             cat::stamp(cv, CLOUD, CAT_CX - 6, g - 64, false);
@@ -5174,7 +5195,7 @@ THANK YOU ♥".into(), 3.0));
                 PK::Ring => {
                     let r = (24 - pt.life).max(1) as f32 * 1.5;
                     for a in 0..24 {
-                        let ang = a as f32 / 24.0 * 6.283;
+                        let ang = a as f32 / 24.0 * std::f32::consts::TAU;
                         cv.set(x + (ang.cos() * r) as i32, y + (ang.sin() * r * 0.6) as i32, b'B');
                     }
                 }
@@ -5485,7 +5506,7 @@ fn draw_portal(cv: &mut Canvas, t: u64, el: f64) {
 fn draw_rift(cv: &mut Canvas, t: u64) {
     let (cx, cy) = (CAT_CX, GROUND - 22);
     for a in 0..48 {
-        let ang = a as f32 / 48.0 * 6.283 + t as f32 * 0.08;
+        let ang = a as f32 / 48.0 * std::f32::consts::TAU + t as f32 * 0.08;
         let (x, y) = (cx + (ang.cos() * 24.0) as i32, cy + (ang.sin() * 24.0) as i32);
         cv.set(x, y, if a % 3 == 0 { b'B' } else { b'U' });
         if a % 6 == 0 {
@@ -5747,7 +5768,7 @@ impl Config {
             sabotage: true,
             hotkeys: false,
             chat_key: "ctrl+alt+space".into(),
-            support_url: String::new(),
+            support_url: crate::store::SUPPORT_URL.into(),
             telemetry: false,
             thought_capture: false,
         }
@@ -5844,6 +5865,8 @@ mod tests {
         let mut b = Brain::bare();
         let mut cv = Canvas::new(W, H, 3);
         let mut now = 3_000_000.0;
+        // physics and errands only: no break nag rerouting her mid-test
+        b.next_break = now + 1e9;
         b.st.roam = true;
         let s = b.scale;
         let fl = b.floor();
@@ -6331,5 +6354,188 @@ mod sequencing {
             }
             eprintln!("seed {seed}: {} naps ({:.0}-{:.0} s), {} games", sleeps.len(), sleeps.iter().map(|s| s.1 - s.0).fold(f64::MAX, f64::min), sleeps.iter().map(|s| s.1 - s.0).fold(0.0, f64::max), plays_ended.len());
         }
+    }
+}
+
+#[cfg(test)]
+mod regressions {
+    use super::*;
+
+    fn labels(items: &[MenuItem]) -> Vec<String> {
+        let mut v = Vec::new();
+        for it in items {
+            v.push(it.label.clone());
+            v.extend(labels(&it.children));
+        }
+        v
+    }
+
+    fn step(b: &mut Brain, secs: f64, now: &mut f64) {
+        for _ in 0..(secs * 60.0) as u32 {
+            *now += 1.0 / 60.0;
+            b.physics(*now);
+            if ((*now * FPS as f64) as u64) != (((*now - 1.0 / 60.0) * FPS as f64) as u64) {
+                b.tick(*now);
+                b.cosmetics();
+            }
+            b.fx.clear();
+        }
+    }
+
+    /// Every game can be stopped, from the menu, the chat, and `poko do stop`.
+    #[test]
+    fn every_game_can_be_stopped() {
+        let mut now = 6_000_000.0;
+        for a in [Act::Ball, Act::Yarn, Act::Laser, Act::Feather, Act::Fish, Act::ChaseCursor, Act::Box, Act::Catnip] {
+            let mut b = Brain::bare();
+            b.tick(now); // (a fresh brain's clock starts with its first tick)
+            b.pointer = Some((500, 500));
+            b.act(a, now);
+            step(&mut b, 0.5, &mut now);
+            assert!(b.playing(), "{a:?} starts a game");
+            let menu = b.menu_tree(now);
+            assert_eq!(menu[0].label, "Stop playing", "{a:?}: the menu offers to stop it");
+            b.act(menu[0].id.map(|i| b.menu_acts[i]).unwrap(), now);
+            assert!(!b.playing() && b.ball.is_none() && !b.yarn, "{a:?} stopped from the menu");
+            // and by talking
+            b.act(a, now);
+            step(&mut b, 0.3, &mut now);
+            b.command("stop", now);
+            assert!(!b.playing(), "{a:?} stopped by saying stop");
+            // and over IPC
+            b.act(a, now);
+            step(&mut b, 0.3, &mut now);
+            b.on_ipc("do stop", now);
+            assert!(!b.playing(), "{a:?} stopped by `poko do stop`");
+            assert!(!labels(&b.menu_tree(now)).contains(&"Stop playing".to_string()), "no stop item when nothing plays");
+        }
+    }
+
+    /// She snatches the cursor, carries it, gives it back when caught, and
+    /// lets go on her own.
+    #[test]
+    fn cursor_snatch_lifecycle() {
+        let mut b = Brain::bare();
+        let mut now = 6_100_000.0;
+        b.tick(now);
+        let s = b.scale;
+        let (fx, fy) = b.feet();
+        b.pointer = Some((fx, fy - 20 * s));
+        b.act(Act::Snatch, now);
+        step(&mut b, 0.5, &mut now);
+        assert!(b.cursor_stolen(), "a cursor right next to her gets snatched");
+        // catching her gives it back (and a pending break starts)
+        b.attn_since = Some(now);
+        b.on_down(1, CAT_CX, GROUND - 20, 0, 0, true, now);
+        assert!(!b.cursor_stolen(), "catching her returns the cursor");
+        assert!(b.break_until.is_some(), "and the break starts");
+        // if you don't catch her, she lets go by herself
+        b.pointer = Some((fx, fy - 20 * s));
+        b.act(Act::Snatch, now);
+        step(&mut b, 0.5, &mut now);
+        assert!(b.cursor_stolen());
+        step(&mut b, 25.0, &mut now);
+        assert!(!b.cursor_stolen(), "she never keeps it for long");
+        // a cursor she can't reach is grabbed anyway after a while
+        b.pointer = Some((fx + 3000, fy - 900));
+        b.act(Act::Snatch, now);
+        step(&mut b, 10.0, &mut now);
+        assert!(b.cursor_stolen() || !b.busy(), "the hunt doesn't go on forever");
+    }
+
+    /// Packs: locked ones can't be worn; unlocks follow the rules; forged
+    /// supporter codes are rejected.
+    #[test]
+    fn outfit_packs_and_unlocks() {
+        let mut b = Brain::bare();
+        b.st.xp = 0.0;
+        b.st.total_breaks = 0;
+        b.st.tasks_done = 0;
+        b.st.games_played = 0;
+        assert!(b.pack_unlocked(4), "streetwear is the starter pack");
+        assert!(!b.pack_unlocked(16), "hazmat needs a high bond level");
+        b.wear_pack(16);
+        assert_eq!(b.pack_now(), 0, "a locked pack isn't worn");
+        b.wear_pack(4);
+        assert_eq!(b.pack_now(), 4);
+        assert_eq!(b.pose().pack, 4, "her pose wears it");
+        b.st.total_breaks = 20;
+        assert!(b.pack_unlocked(5), "20 breaks unlock the cosmic wizard");
+        b.st.tasks_done = 3;
+        assert!(b.pack_unlocked(2), "3 tasks unlock the hacker hoodie");
+        b.st.supporter = "POKO-cG9rby1zdXBwb3J0ZXI6MTpFdmU.AAAA".into();
+        assert!(!b.is_supporter(), "a forged code unlocks nothing");
+        assert!(!b.pack_unlocked(16));
+        // the menu lists all 16, locked ones with their unlock hint
+        let menu = b.menu_tree(b.now);
+        let all = labels(&menu);
+        assert!(all.iter().any(|l| l == "No pack"));
+        assert_eq!(all.iter().filter(|l| crate::cat::packs::PACKS.iter().any(|(_, n)| l.ends_with(n))).count(), 16);
+        assert!(all.iter().any(|l| l == "Unlock all: support Poko ♥"), "the support link is offered");
+        b.wear_pack(0);
+        assert_eq!(b.pack_now(), 0);
+    }
+
+    /// A stale ✓ (from an older question) can't approve the current step.
+    #[test]
+    fn stale_confirm_buttons_do_nothing() {
+        let mut b = Brain::bare();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let (ctx, crx) = std::sync::mpsc::channel();
+        b.powers.handle = Some(crate::agent::AgentHandle { rx: _rx, tx: ctx, cancel: Default::default() });
+        let _ = tx;
+        b.powers.confirm = Some((2, "write ~/x".into()));
+        b.bubble_act = Some((talk::BubbleAct::AgentOk(1), b.t + 100));
+        b.bubble_click(b.now);
+        assert!(b.powers.confirm.is_some(), "the old bubble didn't approve the new question");
+        assert!(crx.try_recv().is_err());
+        b.bubble_act = Some((talk::BubbleAct::AgentOk(2), b.t + 100));
+        b.bubble_click(b.now);
+        assert!(b.powers.confirm.is_none());
+        assert!(matches!(crx.try_recv(), Ok(crate::agent::AgentCmd::Confirm { id: 2, ok: true })));
+    }
+
+    /// "What's on my screen?" is the consent: the screen look isn't asked again,
+    /// but other tier-1 steps (and unrelated chats) still are.
+    #[test]
+    fn asking_about_the_screen_is_consent() {
+        let mut b = Brain::bare();
+        let now = b.now;
+        let screen = crate::agent::tools::describe("look_at_screen", &serde_json::json!({}));
+        b.chat_push(false, "What's on my screen?", false);
+        b.external_confirm((1 << 40) + 1, &screen, now);
+        assert!(b.powers.confirm.is_none(), "auto-approved");
+        assert!(b.fx.iter().any(|f| matches!(f, Fx::ConfirmReply(id, true) if *id == (1 << 40) + 1)));
+        b.external_confirm((1 << 40) + 2, "run `rm -rf ~/x`", now);
+        assert!(b.powers.confirm.is_some(), "a shell command still asks");
+        b.powers.confirm = None;
+        b.chat_push(false, "tell me a joke", false);
+        b.external_confirm((1 << 40) + 3, &screen, now);
+        assert!(b.powers.confirm.is_some(), "no screen talk, so she asks first");
+    }
+
+    /// Agent pet actions reach the pet (notify, remind, remember).
+    #[test]
+    fn agent_pet_actions() {
+        let mut b = Brain::bare();
+        let now = b.now;
+        b.on_agent(crate::agent::AgentEv::Pet(crate::agent::PetAct::Notify("build done".into())), now);
+        assert!(b.fx.iter().any(|f| matches!(f, Fx::Notify(m) if m == "build done")));
+        b.on_agent(crate::agent::AgentEv::Pet(crate::agent::PetAct::Remind { in_secs: 60.0, what: "stretch".into() }), now);
+        assert!(b.st.reminders.iter().any(|r| r.1 == "stretch"));
+        b.on_agent(crate::agent::AgentEv::Pet(crate::agent::PetAct::Remember("likes tea".into())), now);
+        assert!(b.st.notes.iter().any(|n| n.1 == "likes tea"));
+        b.on_agent(crate::agent::AgentEv::Pet(crate::agent::PetAct::Forget("tea".into())), now);
+        assert!(!b.st.notes.iter().any(|n| n.1 == "likes tea"));
+    }
+
+    /// The menu shows your actual chat shortcut.
+    #[test]
+    fn menu_shows_the_chat_shortcut() {
+        let mut b = Brain::bare();
+        b.cfg.chat_key = "alt+space".into();
+        let menu = b.menu_tree(b.now);
+        let ask = menu.iter().find(|m| m.label == "Ask Poko…").unwrap();
+        assert!(ask.hint.contains("Space") && (ask.hint.contains("Alt") || ask.hint.contains('⌥')), "{}", ask.hint);
     }
 }

@@ -73,7 +73,17 @@ pub fn run(kind: Kind, prompt: &str, system: &str, dir: Option<&std::path::Path>
                 cmd.args(["--resume", s]);
             }
             match mode {
-                Mode::ReadOnly => cmd.args(["--allowedTools", "Read Glob Grep WebSearch WebFetch", "--permission-mode", "default"]),
+                // her own tools (screen, files, commands, reminders…) come in
+                // through `poko mcp`; risky ones still ask you in her chat
+                Mode::ReadOnly => cmd.args([
+                    "--mcp-config",
+                    &crate::mcp::claude_config(),
+                    "--strict-mcp-config",
+                    "--allowedTools",
+                    "mcp__poko Read Glob Grep WebSearch WebFetch",
+                    "--permission-mode",
+                    "default",
+                ]),
                 Mode::Edit => cmd.args(["--permission-mode", "acceptEdits"]),
             };
         }

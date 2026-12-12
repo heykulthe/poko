@@ -90,12 +90,14 @@ pub fn run(task: Task, cfg: &AiConfig, ev: &Sender<AgentEv>, cmds: &Receiver<Age
             max_tokens: 32_000,
             web_search: first_party,
         };
+        let label = provider.label();
         let reply = provider.send(&req, &mut |t| {
             let _ = ev.send(match t.strip_prefix('\0') {
                 Some(status) => AgentEv::Status(status.to_string()),
                 None => AgentEv::Text(t.to_string()),
             });
-        }, cancel)?;
+        }, cancel)
+        .map_err(|e| if e == "stopped" { e } else { format!("{label}: {e}") })?;
         usage.0 += reply.usage.0;
         usage.1 += reply.usage.1;
         let text = reply.text();

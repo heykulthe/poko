@@ -53,11 +53,14 @@ pub(super) struct Powers {
     pub last_reply: String,
     pub tokens: (u64, u64),
     pub started: f64,
+    /// which brains are usable, and what `auto` resolves to (checked at most
+    /// every few seconds: the AI page draws often)
+    pub ready: std::cell::RefCell<(f64, Vec<bool>, Option<String>)>,
 }
 
 impl Powers {
     pub fn new(ai: AiConfig) -> Powers {
-        Powers { ai, chat: Default::default(), handle: None, history: Vec::new(), live: String::new(), status: String::new(), confirm: None, confirm_at: 0.0, mood: crate::pfp::Face::Neutral, bursts: Vec::new(), shown: 0, last_reply: String::new(), tokens: (0, 0), started: 0.0 }
+        Powers { ai, chat: Default::default(), handle: None, history: Vec::new(), live: String::new(), status: String::new(), confirm: None, confirm_at: 0.0, mood: crate::pfp::Face::Neutral, bursts: Vec::new(), shown: 0, last_reply: String::new(), tokens: (0, 0), started: 0.0, ready: std::cell::RefCell::new((f64::MIN, Vec::new(), None)) }
     }
 }
 
@@ -160,7 +163,7 @@ impl Brain {
         }
     }
 
-    fn on_agent(&mut self, e: AgentEv, now: f64) {
+    pub(super) fn on_agent(&mut self, e: AgentEv, now: f64) {
         match e {
             AgentEv::Status(s) => {
                 self.powers.status = s.clone();
@@ -186,6 +189,11 @@ impl Brain {
             AgentEv::Confirm { id, what } => {
                 self.powers.confirm = Some((id, what.clone()));
                 self.powers.confirm_at = now;
+                // "what's on my screen?" already is the yes: don't ask again
+                if what.starts_with("look at your screen") && self.asked_about_screen() {
+                    self.agent_confirm(true);
+                    return;
+                }
                 let ask = format!("can i {what}?");
                 if self.bar.is_none() {
                     self.agent_say(&ask, 180.0);
@@ -278,10 +286,32 @@ impl Brain {
         }
     }
 
+    /// `poko mcp` (Claude Code using her tools) wants your OK for a step.
+    pub fn external_confirm(&mut self, id: u64, what: &str, now: f64) {
+        if let Some((old, _)) = self.powers.confirm.take() {
+            if old >= 1 << 40 {
+                self.fx.push(Fx::ConfirmReply(old, false));
+            }
+        }
+        self.on_agent(AgentEv::Confirm { id, what: what.to_string() }, now);
+    }
+
+    /// The user's latest chat message asks her to look at the screen.
+    pub(super) fn asked_about_screen(&self) -> bool {
+        let Some(m) = self.powers.chat.iter().rev().find(|m| !m.poko && !m.note) else { return false };
+        let t = m.text.to_lowercase();
+        let has = |w: &[&str]| w.iter().any(|w| t.contains(w));
+        has(&["screen", "display", "monitor", "window", "on my desktop"])
+            || (has(&["look at", "see this", "see that", "what's this", "whats this", "what is this", "read this", "this error"]) && t.len() < 160)
+    }
+
     /// Answer a pending ✔/✖ question.
     pub(super) fn agent_confirm(&mut self, ok: bool) {
         let Some((id, what)) = self.powers.confirm.take() else { return };
-        if let Some(h) = &self.powers.handle {
+        if id >= 1 << 40 {
+            // asked by `poko mcp`
+            self.fx.push(Fx::ConfirmReply(id, ok));
+        } else if let Some(h) = &self.powers.handle {
             let _ = h.tx.send(AgentCmd::Confirm { id, ok });
         }
         self.chat_push(true, &format!("{} {what}", if ok { "✓ allowed:" } else { "✗ said no to:" }), true);
@@ -313,7 +343,7 @@ impl Brain {
 
     /// "Claude Code (your login)" / "not connected"
     pub(super) fn brain_label(&self) -> String {
-        match self.powers.ai.resolved().as_deref() {
+        match self.resolved_brain().as_deref() {
             Some("anthropic") => "Claude".into(),
             Some("bedrock") => "Claude on Bedrock".into(),
             Some("openai") => "GPT".into(),
@@ -393,24 +423,48 @@ pub(super) const PROVIDERS: &[(&str, &str)] = &[
 ];
 
 impl Brain {
-    /// Can this brain be used right now (key present / CLI installed)?
-    pub(super) fn provider_ready(&self, p: &str) -> bool {
+    /// Refresh the readiness cache if it's stale (never spawns processes).
+    fn ready_refresh(&self) {
         use crate::agent::cli::Kind;
         use crate::agent::config::key;
-        match p {
-            "auto" => AiConfig { provider: "auto".into(), ..AiConfig::default() }.resolved().is_some(),
-            "anthropic" | "openai" | "gemini" => key(p).is_some(),
-            "bedrock" => key("bedrock").is_some() || crate::agent::sigv4::find_creds(None).is_some(),
-            "claude-cli" => Kind::Claude.installed(),
-            "codex-cli" => Kind::Codex.installed(),
-            "gemini-cli" => Kind::Gemini.installed(),
-            _ => true,
+        let mut r = self.powers.ready.borrow_mut();
+        if self.now - r.0 < 5.0 && !r.1.is_empty() {
+            return;
         }
+        let cli = [Kind::Claude.installed(), Kind::Codex.installed(), Kind::Gemini.installed()];
+        let has = |p: &str| key(p).is_some();
+        let bedrock = has("bedrock") || crate::agent::sigv4::find_creds_ex(None, false).is_some();
+        let v: Vec<bool> = PROVIDERS
+            .iter()
+            .map(|(_, p)| match *p {
+                "auto" => has("anthropic") || cli.iter().any(|&c| c) || has("bedrock") || has("openai") || has("gemini"),
+                "anthropic" | "openai" | "gemini" => has(p),
+                "bedrock" => bedrock,
+                "claude-cli" => cli[0],
+                "codex-cli" => cli[1],
+                "gemini-cli" => cli[2],
+                _ => true,
+            })
+            .collect();
+        *r = (self.now, v, self.powers.ai.resolved());
+    }
+
+    /// Can this brain be used right now (key present / CLI installed)?
+    pub(super) fn provider_ready(&self, p: &str) -> bool {
+        self.ready_refresh();
+        let i = PROVIDERS.iter().position(|(_, v)| *v == p).unwrap_or(0);
+        self.powers.ready.borrow().1.get(i).copied().unwrap_or(false)
+    }
+
+    /// What `auto` (or the chosen brain) resolves to, cached.
+    pub(super) fn resolved_brain(&self) -> Option<String> {
+        self.ready_refresh();
+        self.powers.ready.borrow().2.clone()
     }
 
     /// Which key slot the selected provider uses.
     pub(super) fn key_slot(&self) -> Option<&'static str> {
-        match self.powers.ai.resolved().as_deref().unwrap_or(&self.powers.ai.provider) {
+        match self.resolved_brain().as_deref().unwrap_or(&self.powers.ai.provider) {
             "anthropic" => Some("anthropic"),
             "openai" => Some("openai"),
             "gemini" => Some("gemini"),
@@ -422,6 +476,7 @@ impl Brain {
     pub(super) fn ai_set_provider(&mut self, i: usize) {
         if let Some((label, v)) = PROVIDERS.get(i) {
             self.powers.ai.provider = v.to_string();
+            self.powers.ready.borrow_mut().0 = f64::MIN;
             self.powers.ai.model.clear();
             self.powers.ai.save();
             self.powers.history.clear();
@@ -449,6 +504,7 @@ impl Brain {
         }
         match crate::agent::config::set_key(slot, &k) {
             Ok(()) => {
+                self.powers.ready.borrow_mut().0 = f64::MIN;
                 // don't leave the secret on the clipboard or in the history
                 self.clip_hist.retain(|c| c.trim() != k);
                 self.fx.push(Fx::Copy(String::new()));

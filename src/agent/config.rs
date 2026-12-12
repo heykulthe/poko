@@ -74,11 +74,27 @@ pub const KEY_NAMES: [(&str, &str); 4] = [
     ("bedrock", "AWS_BEARER_TOKEN_BEDROCK"),
 ];
 
+/// keys.txt, re-read only when the file changes (the UI asks often).
+fn keys_file() -> BTreeMap<String, String> {
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<(Option<std::time::SystemTime>, BTreeMap<String, String>)>> = Mutex::new(None);
+    let mtime = std::fs::metadata(dir().join("keys.txt")).and_then(|m| m.modified()).ok();
+    let mut c = CACHE.lock().unwrap();
+    if let Some((t, kv)) = c.as_ref() {
+        if *t == mtime {
+            return kv.clone();
+        }
+    }
+    let kv = read_kv("keys.txt");
+    *c = Some((mtime, kv.clone()));
+    kv
+}
+
 /// An API key: environment first, then keys.txt.
 pub fn key(provider: &str) -> Option<String> {
     let env = KEY_NAMES.iter().find(|(p, _)| *p == provider).map(|(_, e)| *e)?;
     let from_env = std::env::var(env).ok().or_else(|| if provider == "gemini" { std::env::var("GOOGLE_API_KEY").ok() } else { None });
-    from_env.filter(|k| !k.trim().is_empty()).or_else(|| read_kv("keys.txt").get(provider).cloned().filter(|k| !k.is_empty()))
+    from_env.filter(|k| !k.trim().is_empty()).or_else(|| keys_file().get(provider).cloned().filter(|k| !k.is_empty()))
 }
 
 /// Save (or with an empty value, remove) a key in keys.txt, owner-only.

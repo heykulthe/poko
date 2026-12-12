@@ -31,6 +31,13 @@ pub fn system_prompt(style: Style, ctx: &Context, own_tools: bool) -> String {
         name = if ctx.pet_name.is_empty() { "Poko" } else { &ctx.pet_name },
         os = if ctx.os.is_empty() { std::env::consts::OS } else { &ctx.os },
     );
+    if own_tools {
+        s += "\nYour powers on this computer are the `poko` MCP tools (mcp__poko__*): look_at_screen to see the screen \
+              (do this whenever the user mentions their screen, an error or \"this\"), list_folder / find_files / move / trash / \
+              write_file for files, run_command for anything else, system_check and recent_errors for health, clipboard_read / \
+              clipboard_write, save_note, remind, remember, notify, open, pet_action. Use them instead of telling the user \
+              what to do. Risky steps ask the user for you, so just call them. Never say you can't see the screen: look.\n";
+    }
     if !own_tools {
         s += "\nHow you work:\n\
               - Act, don't ask permission in words: risky tools automatically ask the user with a ✔/✖ button, so just call them.\n\
@@ -95,19 +102,6 @@ pub fn clean(text: &str) -> String {
         }
     }
     out.join("\n").trim().to_string()
-}
-
-/// Split a reply into at most `n` texting-style bursts (by paragraphs, then sentences).
-pub fn bursts(text: &str, n: usize) -> Vec<String> {
-    let paras: Vec<&str> = text.split("\n\n").map(|p| p.trim()).filter(|p| !p.is_empty()).collect();
-    let mut parts: Vec<String> = if paras.len() > 1 { paras.iter().map(|s| s.to_string()).collect() } else { sentences(text) };
-    while parts.len() > n {
-        // merge the shortest neighbouring pair
-        let i = (0..parts.len() - 1).min_by_key(|&i| parts[i].len() + parts[i + 1].len()).unwrap_or(0);
-        let b = parts.remove(i + 1);
-        parts[i] = format!("{} {}", parts[i], b);
-    }
-    parts
 }
 
 fn sentences(t: &str) -> Vec<String> {
@@ -196,8 +190,6 @@ mod tests {
     fn bursts_and_bubbles() {
         let p = pages("found it. it was in downloads. want me to open it? also there is a second copy. and a third one.", 26, 3);
         assert!(p.len() >= 2 && p.iter().all(|x| !bubble(x, 26, 3).1 || !x.contains(". ")), "{p:?}");
-        let b = bursts("found it. it was in downloads. want me to open it? also there is a second copy. and a third.", 3);
-        assert!(b.len() <= 3 && b.len() >= 2, "{b:?}");
         let (t, cut) = bubble("found it in downloads, the invoice from march. want me to open it now or later?", 24, 2);
         assert!(cut);
         assert!(t.lines().count() <= 2 && t.ends_with('…'), "{t}");

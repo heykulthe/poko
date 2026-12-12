@@ -108,11 +108,10 @@ pub enum JobResult {
 pub fn spawn(job: Job, tz: i64, tx: Sender<JobResult>) {
     std::thread::spawn(move || {
         let r = match job {
-            Job::Alchemy => JobResult::Alchemy(clipboard_get().and_then(|c| transmute(&c, tz)).map(|a| {
+            Job::Alchemy => JobResult::Alchemy(clipboard_get().and_then(|c| transmute(&c, tz)).inspect(|a| {
                 if a.write_back {
                     clipboard_set(&a.output);
                 }
-                a
             })),
             Job::Prompt { title } => JobResult::Prompt { text: prompt("Poko: save your train of thought (1 line)"), title },
             Job::Tell => JobResult::Tell(prompt("Tell Poko… (come here, follow me, remind me to … in 10 min)")),

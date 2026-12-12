@@ -25,7 +25,7 @@ static MEDIUM: &[u8] = include_bytes!("../assets/fonts/InterDisplay-Medium.ttf")
 static SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/InterDisplay-SemiBold.ttf");
 
 fn load(bytes: &[u8]) -> Option<Font> {
-    Font::from_bytes(bytes.to_vec(), FontSettings { scale: 40.0, ..FontSettings::default() }).ok()
+    Font::from_bytes(bytes, FontSettings { scale: 40.0, ..FontSettings::default() }).ok()
 }
 
 fn fonts() -> &'static Fonts {

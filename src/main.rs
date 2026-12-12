@@ -1,3 +1,5 @@
+// Style lints that don't fit this codebase (tick maths, rig builders with many params)
+#![allow(clippy::manual_is_multiple_of, clippy::too_many_arguments, clippy::type_complexity)]
 //! Poko — a tiny low-poly pixel cat that lives in the bottom-right corner of
 //! your screen and pesters you into taking breaks.
 
@@ -7,6 +9,7 @@ mod keys;
 mod menu;
 mod pfp;
 mod supporter;
+mod mcp;
 mod brain;
 mod cat;
 mod sound;
@@ -181,7 +184,7 @@ fn sheet(path: &str) {
     println!("wrote {path}");
 }
 
-fn socket_path() -> std::path::PathBuf {
+pub(crate) fn socket_path() -> std::path::PathBuf {
     std::env::var_os("XDG_RUNTIME_DIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(store::cache_dir)
@@ -189,7 +192,7 @@ fn socket_path() -> std::path::PathBuf {
 }
 
 /// Send one line to a running Poko (if any).
-fn ipc_send(line: &str) -> bool {
+pub(crate) fn ipc_send(line: &str) -> bool {
     use std::io::Write;
     match std::os::unix::net::UnixStream::connect(socket_path()) {
         Ok(mut s) => s.write_all(format!("{line}\n").as_bytes()).is_ok(),
@@ -252,6 +255,16 @@ fn cli(args: &[String]) -> Option<i32> {
                 return Some(1);
             }
             Some(0)
+        }
+        Some("mcp") => {
+            // Poko's tools for Claude Code / Claude Desktop / Cursor (stdio MCP)
+            if args.get(1).map(|a| a == "install").unwrap_or(false) {
+                let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "poko".into());
+                println!("Claude Code:     claude mcp add poko -- {exe} mcp");
+                println!("Claude Desktop / Cursor (mcpServers):\n{}", mcp::claude_config());
+                return Some(0);
+            }
+            Some(mcp::serve())
         }
         Some("chat") => {
             // toggle the chat window (bind this to a key on Wayland desktops)
@@ -450,6 +463,9 @@ fn main() {
     // POKO_TRACE=1: log how long input takes to reach the screen
     let trace = std::env::var_os("POKO_TRACE").is_some();
     let mut pf = Prof { on: std::env::var_os("POKO_PROF").is_some(), t: [Duration::ZERO; 13], last: Instant::now(), cpu0: proc_cpu_secs() };
+    // `poko mcp` connections waiting for your ✓/✗
+    let mut confirm_waiting: Vec<(u64, std::os::unix::net::UnixStream)> = Vec::new();
+    let mut next_confirm = 0u64;
     let mut popup: Option<menu::Popup> = None;
     let mut popup_dirty = false;
     let render_every = Duration::from_millis(62);
@@ -564,12 +580,23 @@ fn main() {
         }
         // local IPC (poko watch / poko say)
         while let Ok((stream, _)) = listener.accept() {
-            use std::io::Read;
+            use std::io::{BufRead, Read};
             let _ = stream.set_nonblocking(false);
             let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
-            let mut buf = String::new();
-            let _ = stream.take(4096).read_to_string(&mut buf);
-            for line in buf.lines() {
+            let Ok(clone) = stream.try_clone() else { continue };
+            let mut r = std::io::BufReader::new(clone.take(64 * 1024));
+            let mut first = String::new();
+            let _ = r.read_line(&mut first);
+            if let Some(what) = first.trim().strip_prefix("confirm ") {
+                // `poko mcp` asks to OK a risky step: it waits on this connection
+                next_confirm += 1;
+                let id = (1u64 << 40) + next_confirm;
+                brain.external_confirm(id, what, now);
+                confirm_waiting.push((id, stream));
+                continue;
+            }
+            brain.on_ipc(first.trim(), now);
+            for line in r.lines().map_while(Result::ok) {
                 brain.on_ipc(line.trim(), now);
             }
         }
@@ -650,7 +677,7 @@ fn main() {
                     win.open_panel(u.w, u.h);
                     panel_dirty = true;
                 }
-                Fx::Notify(m) => sound::notify(&m),
+                Fx::Notify(m) => sound::notify(&m, brain.notify_icon().as_deref()),
                 Fx::Move(x, y) => target = (x, y),
                 Fx::Show(v) => {
                     visible = v;
@@ -716,6 +743,13 @@ fn main() {
                             popup_dirty = true;
                             brain.set_menu_shown(true);
                         }
+                    }
+                }
+                Fx::ConfirmReply(id, ok) => {
+                    if let Some(i) = confirm_waiting.iter().position(|c| c.0 == id) {
+                        use std::io::Write;
+                        let (_, mut s) = confirm_waiting.remove(i);
+                        let _ = writeln!(s, "{}", if ok { "yes" } else { "no" });
                     }
                 }
                 Fx::MenuClose => {
@@ -908,9 +942,7 @@ fn main() {
         let until = wake.saturating_duration_since(Instant::now());
         // Block until input arrives (window events or a `poko …` command on the
         // socket) or the next deadline, so clicks and hovers are handled at once.
-        let cap = if moving || brain.dragging() || brain.lively() {
-            Duration::from_millis(16)
-        } else if brain.bar_animating(now_secs()) {
+        let cap = if moving || brain.dragging() || brain.lively() || brain.bar_animating(now_secs()) {
             Duration::from_millis(16)
         } else if brain.agent_busy() {
             // her agent streams replies from another thread

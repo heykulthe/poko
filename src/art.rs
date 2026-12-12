@@ -32,7 +32,7 @@ static DOG: AtomicU8 = AtomicU8::new(0);
 /// 1 = classic comic-strip style (flat fills, ink lines), 0 = soft shaded style.
 static COMIC: AtomicU8 = AtomicU8::new(1);
 pub fn set_style(name: &str) {
-    COMIC.store((name.trim().to_ascii_lowercase() != "soft") as u8, Ordering::Relaxed);
+    COMIC.store((!name.trim().eq_ignore_ascii_case("soft")) as u8, Ordering::Relaxed);
 }
 pub fn is_comic() -> bool {
     COMIC.load(Ordering::Relaxed) == 1
@@ -349,7 +349,7 @@ pub enum Ink {
 
 /// Palette ramps for anti-aliased text (index 0x80 + group*16 + level).
 pub fn ramp(c: u8) -> Option<[u8; 4]> {
-    if c < 0x80 || c >= 0xB0 {
+    if !(0x80..0xB0).contains(&c) {
         return None;
     }
     let g = (c - 0x80) / 16;
@@ -458,7 +458,7 @@ pub fn sentence_case(s: &str) -> String {
             let lower = w.to_lowercase();
             let fixed = match lower.as_str() {
                 "i" => "I".to_string(),
-                x if x.starts_with("i'") => format!("I{}", &w[1..].to_lowercase()),
+                x if x.starts_with("i'") => format!("I{}", w[1..].to_lowercase()),
                 "poko" | "poko!" | "poko," => {
                     let mut c = lower.clone();
                     c.replace_range(0..1, "P");

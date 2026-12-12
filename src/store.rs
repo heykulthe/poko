@@ -79,6 +79,10 @@ pub struct Config {
     pub thought_capture: bool,
 }
 
+/// Where "Unlock all: support Poko ♥" goes (the author's donation page).
+/// A Buy Me a Coffee link can be added here later.
+pub const SUPPORT_URL: &str = "https://paypal.me/povsiddhesh";
+
 const DEFAULT_CONFIG: &str = "\
 config_version = 2
 # Poko config. Edit and restart Poko (or right-click > BYE, then start again).
@@ -191,7 +195,7 @@ impl Config {
             sabotage: get(&m, "sabotage", true),
             hotkeys: get(&m, "hotkeys", true),
             chat_key: m.get("chat_key").cloned().unwrap_or_else(|| "ctrl+alt+space".into()),
-            support_url: m.get("support_url").cloned().unwrap_or_default(),
+            support_url: m.get("support_url").cloned().filter(|u| !u.trim().is_empty()).unwrap_or_else(|| SUPPORT_URL.into()),
             telemetry: get(&m, "telemetry", true),
             thought_capture: get(&m, "thought_capture", false),
             birthday: m.get("birthday").and_then(|b| {

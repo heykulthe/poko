@@ -195,7 +195,7 @@ fn chatter() -> Vec<f32> {
     for k in 0..5 {
         let mut c = meow(0.07, 900.0 + k as f32 * 40.0, 1300.0);
         out.append(&mut c);
-        out.extend(std::iter::repeat(0.0).take((SR as f32 * 0.05) as usize));
+        out.extend(std::iter::repeat_n(0.0, (SR as f32 * 0.05) as usize));
     }
     out
 }
@@ -263,13 +263,13 @@ fn pant() -> Vec<f32> {
             lp += (nz.next() - lp) * if k % 2 == 0 { 0.35 } else { 0.2 };
             out.push(lp * 1.6 * env(t, 0.2, 0.5));
         }
-        out.extend(std::iter::repeat(0.0).take((SR as f32 * 0.07) as usize));
+        out.extend(std::iter::repeat_n(0.0, (SR as f32 * 0.07) as usize));
     }
     out
 }
 
 fn synth_dog(s: Snd) -> Vec<f32> {
-    let gap = |o: &mut Vec<f32>, secs: f32| o.extend(std::iter::repeat(0.0).take((SR as f32 * secs) as usize));
+    let gap = |o: &mut Vec<f32>, secs: f32| o.extend(std::iter::repeat_n(0.0, (SR as f32 * secs) as usize));
     match s {
         Snd::Meow => {
             let mut o = bark(0.17, 430.0, 220.0);
@@ -484,7 +484,7 @@ impl Sounds {
     }
 }
 
-pub fn notify(msg: &str) {
+pub fn notify(msg: &str, icon: Option<&Path>) {
     let mut cmd = if cfg!(target_os = "macos") {
         let esc = msg.replace('\\', "").replace('"', "'");
         let mut c = Command::new("osascript");
@@ -497,6 +497,9 @@ pub fn notify(msg: &str) {
         }
         let mut c = Command::new("notify-send");
         c.args(["-a", "Poko", "-u", "normal"]);
+        if let Some(i) = icon {
+            c.arg("-i").arg(i);
+        }
         if !SOUND_ENABLED {
             c.args(["-h", "boolean:suppress-sound:true"]);
         }

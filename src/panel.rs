@@ -269,7 +269,7 @@ impl Brain {
                 button(ui, st, "Remove", CX + CW - 92.0, 228.0, 76.0, false, Act::AiClearKey);
             }
             None => {
-                let msg = match ai.resolved().as_deref() {
+                let msg = match self.resolved_brain().as_deref() {
                     Some(p) if p.ends_with("-cli") => "Uses your own login for that tool. Nothing to paste.",
                     _ if ai.provider == "off" => "Her agent brain is off. Pet things still work.",
                     _ => "Nothing connected yet: pick Claude, GPT, Gemini or Bedrock and paste a key, or install the claude CLI.",

@@ -78,6 +78,7 @@ impl Shortcut {
     }
 
     /// macOS virtual key code (kVK_*).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn mac_keycode(&self) -> Option<u32> {
         const LETTERS: &[(char, u32)] = &[
             ('a', 0), ('s', 1), ('d', 2), ('f', 3), ('h', 4), ('g', 5), ('z', 6), ('x', 7), ('c', 8), ('v', 9), ('b', 11), ('q', 12), ('w', 13), ('e', 14),
@@ -102,6 +103,7 @@ impl Shortcut {
     }
 
     /// Carbon modifier mask.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn mac_mods(&self) -> u32 {
         (self.sup as u32) << 8 | (self.shift as u32) << 9 | (self.alt as u32) << 11 | (self.ctrl as u32) << 12
     }

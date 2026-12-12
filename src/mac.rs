@@ -1092,7 +1092,7 @@ impl Window {
         if mode == 2 {
             let frame = NSScreen::mainScreen(self.mtm).map(|s| s.frame()).unwrap_or(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1440.0, 900.0)));
             let (w, _) = clear_window(self.mtm, frame);
-            unsafe { w.setLevel(2) };
+            w.setLevel(2);
             w.setIgnoresMouseEvents(false);
             w.orderFrontRegardless();
             self.win.orderFrontRegardless();

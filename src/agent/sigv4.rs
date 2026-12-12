@@ -94,6 +94,11 @@ fn signing_key(secret: &str, date: &str, region: &str, service: &str) -> Vec<u8>
 /// in ~/.aws/credentials (AWS_PROFILE or `default`), then `aws configure
 /// export-credentials` (covers SSO and assumed roles) if the CLI is installed.
 pub fn find_creds(profile: Option<&str>) -> Option<Creds> {
+    find_creds_ex(profile, true)
+}
+
+/// `allow_cli = false` never runs the AWS CLI (fast; for the UI).
+pub fn find_creds_ex(profile: Option<&str>, allow_cli: bool) -> Option<Creds> {
     if let (Ok(k), Ok(s)) = (std::env::var("AWS_ACCESS_KEY_ID"), std::env::var("AWS_SECRET_ACCESS_KEY")) {
         if !k.is_empty() && !s.is_empty() {
             return Some(Creds { key_id: k, secret: s, token: std::env::var("AWS_SESSION_TOKEN").ok().filter(|t| !t.is_empty()) });
@@ -123,6 +128,9 @@ pub fn find_creds(profile: Option<&str>) -> Option<Creds> {
         if !c.key_id.is_empty() && !c.secret.is_empty() {
             return Some(c);
         }
+    }
+    if !allow_cli {
+        return None;
     }
     let out = std::process::Command::new("aws").args(["configure", "export-credentials", "--profile", &prof, "--format", "process"]).output().ok()?;
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;

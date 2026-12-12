@@ -288,7 +288,7 @@ impl Brain {
         let (nx, ny) = (a.x + a.vx * dt, a.y + a.vy * dt);
         let mut nx = nx;
         if nx < lo as f32 || nx > hi as f32 {
-            nx = nx.clamp(lo as f32, hi as f32);
+            nx = nx.clamp(lo as f32, hi.max(lo) as f32);
             a.vx = -a.vx * 0.35;
         }
         let ny = ny.max(self.wa.1 as f32 + 52.0 * s);
@@ -577,7 +577,7 @@ impl Brain {
         let s = self.scale;
         let (lo, hi) = self.x_range();
         let tops: Vec<Plat> = self.plats.clone();
-        let (fx, fy) = self.feet();
+        let (fx, _) = self.feet();
         let up = !tops.is_empty() && self.rng.chance(0.55);
         let (x, p) = if up {
             let p = tops[(self.rng.next() % tops.len() as u64) as usize];
@@ -589,7 +589,7 @@ impl Brain {
             if (x - fx).abs() < (span * 0.12) as i32 {
                 x = if fx > (lo + hi) / 2 { fx - (span * 0.3) as i32 } else { fx + (span * 0.3) as i32 };
             }
-            (x.clamp(lo, hi), if fy == self.floor().y { self.floor() } else { self.floor() })
+            (x.clamp(lo, hi), self.floor())
         };
         let speed = match self.st.activity {
             0 => 1,
@@ -782,7 +782,9 @@ impl Brain {
         let cols = (((hi - lo) / BELT_GAP).floor() as usize + 1).clamp(1, n);
         let rows = n.div_ceil(cols);
         // just above her head as it was last drawn (lower when she's curled up)
-        let base = (self.head_y.get() as f32 - 10.0).clamp(BELT_R + 10.0 + (rows - 1) as f32 * (BELT_R * 2.0 + 3.0), self.head_top() + 6.0);
+        // (min can pass max when a narrow visible strip wraps the belt into many rows)
+        let top = BELT_R + 10.0 + (rows - 1) as f32 * (BELT_R * 2.0 + 3.0);
+        let base = (self.head_y.get() as f32 - 10.0).clamp(top, (self.head_top() + 6.0).max(top));
         let mut v = Vec::with_capacity(n);
         for r in 0..rows {
             let in_row = (n - r * cols).min(cols);

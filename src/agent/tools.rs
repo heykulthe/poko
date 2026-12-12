@@ -38,6 +38,7 @@ pub fn specs(client_web_search: bool) -> Vec<ToolSpec> {
         s("remember", "Remember a fact or preference about the user for the future.", obj(json!({ "fact": {"type": "string"} }), &["fact"]), 0),
         s("forget", "Forget remembered facts that contain this text.", obj(json!({ "about": {"type": "string"} }), &["about"]), 0),
         s("remind", "Remind the user of something later (chime + bubble + notification).", obj(json!({ "in_minutes": {"type": "number"}, "what": {"type": "string"} }), &["in_minutes", "what"]), 0),
+        s("notify", "Show the user a desktop notification (for things they should see even if they look away).", obj(json!({ "text": {"type": "string"} }), &["text"]), 0),
         s("open", "Open a URL, file or folder with the default app.", obj(json!({ "target": {"type": "string"} }), &["target"]), 0),
         s("pet_action", "Make Poko do something visible: one of dance, happy, think, sleep, zoomies, sad, wave, stretch.", obj(json!({ "action": {"type": "string"} }), &["action"]), 0),
         s("run_command", "Run a shell command (bash on Linux/macOS) and return its output and exit code. Use for anything the other tools can't do.", obj(json!({ "command": {"type": "string"}, "cwd": {"type": "string"}, "timeout_s": {"type": "integer", "description": "default 60, max 600"} }), &["command"]), 1),
@@ -296,7 +297,7 @@ pub fn run(name: &str, i: &Value, ctx: &Ctx) -> Result<Vec<Value>, String> {
                 let size = m.as_ref().map(|m| m.len()).unwrap_or(0);
                 rows.push((t, format!("{}{}\t{}\t{}", e.file_name().to_string_lossy(), if dir { "/" } else { "" }, if dir { "-".into() } else { human(size) }, ago(t))));
             }
-            rows.sort_by(|a, b| b.0.cmp(&a.0));
+            rows.sort_by_key(|r| std::cmp::Reverse(r.0));
             let n = rows.len();
             let mut out: Vec<String> = rows.into_iter().take(300).map(|r| r.1).collect();
             if n > 300 {
@@ -385,6 +386,10 @@ pub fn run(name: &str, i: &Value, ctx: &Ctx) -> Result<Vec<Value>, String> {
             let opener = if cfg!(target_os = "macos") { "open" } else if cfg!(windows) { "explorer" } else { "xdg-open" };
             Command::new(opener).arg(&target).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
             Ok(text(format!("opened {t}")))
+        }
+        "notify" => {
+            let _ = ctx.ev.send(AgentEv::Pet(PetAct::Notify(s(i, "text").chars().take(300).collect())));
+            Ok(text("notified"))
         }
         "pet_action" => {
             let _ = ctx.ev.send(AgentEv::Pet(PetAct::Animate(s(i, "action").into())));
@@ -559,7 +564,7 @@ pub fn find(root: &Path, words: &[String], cancel: &AtomicBool) -> Vec<(std::tim
             }
         }
     }
-    hits.sort_by(|a, b| b.0.cmp(&a.0));
+    hits.sort_by_key(|h| std::cmp::Reverse(h.0));
     hits.truncate(40);
     hits
 }

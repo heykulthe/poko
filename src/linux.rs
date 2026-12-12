@@ -16,6 +16,9 @@ use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
+/// The tallest the chat window gets, in pixels (window-manager size hint).
+const BAR_MAX_PX: u32 = 4096;
+
 pub struct Window {
     conn: RustConnection,
     win: u32,
@@ -294,6 +297,10 @@ impl Window {
                     if let Some(k) = self.translate_key(e.detail, u16::from(e.state)) {
                         out.push(Ev::BarKey(k));
                     }
+                }
+                Event::FocusIn(e) if Some(e.event) == self.bar => {
+                    // the window manager focused the chat: typing goes there
+                    self.bar_grabbed = true;
                 }
                 Event::ButtonPress(e) if Some(e.event) == self.bar => {
                     if e.detail == 1 {
@@ -1322,15 +1329,42 @@ impl Window {
             0,
             WindowClass::INPUT_OUTPUT,
             0,
+            // A window the window manager manages (not override-redirect): on
+            // Wayland, XWayland can only give the keyboard to a window the
+            // compositor has focused, so a self-grabbing popup typed into
+            // whatever app was focused instead.
             &CreateWindowAux::new()
-                .override_redirect(1)
                 .background_pixel(0xfbfbfd)
-                .event_mask(EventMask::KEY_PRESS | EventMask::BUTTON_PRESS | EventMask::EXPOSURE),
+                .event_mask(EventMask::KEY_PRESS | EventMask::BUTTON_PRESS | EventMask::EXPOSURE | EventMask::FOCUS_CHANGE),
         );
         self.round_corners(id, w, h, s);
+        let utf8 = self.atom("UTF8_STRING");
+        let net_name = self.atom("_NET_WM_NAME");
         let _ = self.conn.change_property8(PropMode::REPLACE, id, AtomEnum::WM_NAME, AtomEnum::STRING, b"Poko chat");
+        let _ = self.conn.change_property8(PropMode::REPLACE, id, net_name, utf8, "Poko chat".as_bytes());
+        let _ = self.conn.change_property8(PropMode::REPLACE, id, AtomEnum::WM_CLASS, AtomEnum::STRING, b"poko-chat\0Poko\0");
+        // a borderless dialog, kept above, out of the taskbar and switcher
+        let (wtype, dialog) = (self.atom("_NET_WM_WINDOW_TYPE"), self.atom("_NET_WM_WINDOW_TYPE_DIALOG"));
+        let _ = self.conn.change_property32(PropMode::REPLACE, id, wtype, AtomEnum::ATOM, &[dialog]);
+        let state = self.atom("_NET_WM_STATE");
+        let st: Vec<u32> = ["_NET_WM_STATE_ABOVE", "_NET_WM_STATE_SKIP_TASKBAR", "_NET_WM_STATE_SKIP_PAGER"].iter().map(|a| self.atom(a)).collect();
+        let _ = self.conn.change_property32(PropMode::REPLACE, id, state, AtomEnum::ATOM, &st);
+        let motif = self.atom("_MOTIF_WM_HINTS");
+        let _ = self.conn.change_property32(PropMode::REPLACE, id, motif, motif, &[2, 0, 0, 0, 0]); // no decorations
+        // where it goes (user-specified position), and that it takes input
+        let mut hints = [0u32; 18];
+        hints[0] = 1 | 16 | 32; // USPosition | PMinSize | PMaxSize
+        hints[1] = x as u32;
+        hints[2] = y as u32;
+        hints[5] = w as u32;
+        hints[6] = h as u32;
+        hints[7] = w as u32;
+        hints[8] = BAR_MAX_PX;
+        let _ = self.conn.change_property32(PropMode::REPLACE, id, AtomEnum::WM_NORMAL_HINTS, AtomEnum::WM_SIZE_HINTS, &hints);
+        let _ = self.conn.change_property32(PropMode::REPLACE, id, AtomEnum::WM_HINTS, AtomEnum::WM_HINTS, &[1, 1, 0, 0, 0, 0, 0, 0, 0]);
         let _ = self.conn.map_window(id);
-        let _ = self.conn.configure_window(id, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
+        let _ = self.conn.configure_window(id, &ConfigureWindowAux::new().x(x).y(y).stack_mode(StackMode::ABOVE));
+        self.activate(id);
         let _ = self.conn.flush();
         self.bar = Some(id);
         self.bar_size = (w, h);
@@ -1338,6 +1372,15 @@ impl Window {
         self.bar_tries = 0;
         self.bar_prev32.clear();
         self.grab_bar_keyboard();
+    }
+
+    /// Ask the window manager to focus a window (as a pager request, which
+    /// KWin's focus-stealing prevention lets through), and focus it ourselves.
+    fn activate(&mut self, id: u32) {
+        let active = self.atom("_NET_ACTIVE_WINDOW");
+        let ev = ClientMessageEvent::new(32, id, active, [2u32, x11rb::CURRENT_TIME, 0, 0, 0]);
+        let _ = self.conn.send_event(false, self.root, EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY, ev);
+        let _ = self.conn.set_input_focus(InputFocus::PARENT, id, x11rb::CURRENT_TIME);
     }
 
     fn round_corners(&mut self, id: u32, w: usize, h: usize, s: f32) {
@@ -1355,6 +1398,7 @@ impl Window {
     }
 
     /// The chat grew or shrank: same top edge, new height.
+    /// (The WM's size limits allow it to grow up to BAR_MAX_PX.)
     pub fn resize_bar(&mut self, w: usize, h: usize, s: f32) {
         let Some(id) = self.bar else { return };
         if self.bar_size == (w, h) {

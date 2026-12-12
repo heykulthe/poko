@@ -62,7 +62,11 @@ const ROW: f32 = 24.0;
 const SEP: f32 = 9.0;
 const RADIUS: f32 = 8.0;
 const FONT: f32 = 13.0;
-const MIN_W: f32 = 190.0;
+const MIN_W: f32 = 200.0;
+/// the root menu's face/name header
+const HEADER: f32 = 50.0;
+/// room for the icon column in front of labels
+const ICON_COL: f32 = 20.0;
 
 const BG: u32 = 0xf7f7f9;
 const BORDER: u32 = 0xc9c9cf;
@@ -71,6 +75,7 @@ const SEC: u32 = 0x86868b;
 const DIM: u32 = 0xb0b0b5;
 const ACCENT: u32 = 0x0a84ff;
 const LINE: u32 = 0xe1e1e6;
+const ICON: u32 = 0x6e6e73;
 
 pub struct Level {
     pub items: Vec<MenuItem>,
@@ -82,12 +87,25 @@ pub struct Level {
     pub hover: Option<usize>,
     /// item in the parent level this submenu belongs to
     parent: Option<usize>,
+    /// where the first row starts (below the header on the root level)
+    top: f32,
+    /// the root level shows icons in front of its items
+    icons: bool,
     pub ui: Ui,
     pub dirty: bool,
 }
 
+/// The root menu's header: her face, name and how she is.
+pub struct Header {
+    pub face: Vec<u32>,
+    pub size: usize,
+    pub title: String,
+    pub sub: String,
+}
+
 pub struct Popup {
     pub levels: Vec<Level>,
+    header: Option<Header>,
     s: f32,
     screen: (i32, i32, i32, i32),
     /// when it opened (for press-drag-release selection)
@@ -107,16 +125,31 @@ fn item_h(it: &MenuItem) -> f32 {
 impl Popup {
     /// Open at the cursor (screen px), kept inside `screen` (x, y, w, h).
     pub fn new(items: Vec<MenuItem>, at: (i32, i32), screen: (i32, i32, i32, i32), s: f32, now: f64) -> Popup {
-        let mut p = Popup { levels: Vec::new(), s, screen, opened: now, origin: at, moved: false };
+        let mut p = Popup { levels: Vec::new(), header: None, s, screen, opened: now, origin: at, moved: false };
         let lv = p.layout(items, at, None, None);
         p.levels.push(lv);
         p
     }
 
+    /// Put her face and mood on top of the menu.
+    pub fn set_header(&mut self, h: Header) {
+        self.header = Some(h);
+        let items = std::mem::take(&mut self.levels[0].items);
+        let lv = self.layout(items, self.origin, None, None);
+        self.levels = vec![lv];
+    }
+
     fn layout(&self, items: Vec<MenuItem>, at: (i32, i32), parent: Option<usize>, beside: Option<(i32, i32)>) -> Level {
         let s = self.s;
         let probe = Ui::new(1, 1, s);
+        let root = parent.is_none();
+        let icons = root && items.iter().filter(|i| glyph(&i.label).is_some()).count() * 2 >= items.iter().filter(|i| !i.separator).count();
+        let top = PAD + if root && self.header.is_some() { HEADER } else { 0.0 };
+        let lead = if icons { ICON_COL } else { 0.0 };
         let mut lw: f32 = MIN_W;
+        if let (true, Some(h)) = (root, &self.header) {
+            lw = lw.max(58.0 + probe.text_w(&h.title, 14.0, Weight::Semibold).max(probe.text_w(&h.sub, 11.5, Weight::Regular)) + 16.0);
+        }
         for it in &items {
             if it.separator {
                 continue;
@@ -124,9 +157,9 @@ impl Popup {
             let tw = probe.text_w(&it.label, FONT, Weight::Regular);
             let hw = if it.hint.is_empty() { 0.0 } else { probe.text_w(&it.hint, FONT - 1.0, Weight::Regular) + 18.0 };
             // check column + label + hint/chevron + padding
-            lw = lw.max(22.0 + tw + hw + if it.children.is_empty() { 14.0 } else { 26.0 });
+            lw = lw.max(22.0 + lead + tw + hw + if it.children.is_empty() { 14.0 } else { 26.0 });
         }
-        let lh = PAD * 2.0 + items.iter().map(item_h).sum::<f32>();
+        let lh = top + PAD + items.iter().map(item_h).sum::<f32>();
         let (w, h) = ((lw * s).ceil() as i32, (lh * s).ceil() as i32);
         let (sx, sy, sw, sh) = self.screen;
         let (mut x, mut y) = at;
@@ -141,7 +174,7 @@ impl Popup {
             y = if beside.is_none() && at.1 - h >= sy { at.1 - h } else { sy + sh - h };
         }
         y = y.max(sy);
-        Level { items, x, y, w, h, hover: None, parent, ui: Ui::new(lw.ceil() as usize, lh.ceil() as usize, s), dirty: true }
+        Level { items, x, y, w, h, hover: None, parent, top, icons, ui: Ui::new(lw.ceil() as usize, lh.ceil() as usize, s), dirty: true }
     }
 
     /// Row index under a screen point, for one level.
@@ -151,7 +184,7 @@ impl Popup {
             return None;
         }
         let ly = (ry - lv.y) as f32 / self.s;
-        let mut y = PAD;
+        let mut y = lv.top;
         for (i, it) in lv.items.iter().enumerate() {
             let h = item_h(it);
             if ly >= y && ly < y + h {
@@ -164,7 +197,7 @@ impl Popup {
 
     fn row_top(&self, li: usize, i: usize) -> i32 {
         let lv = &self.levels[li];
-        let y: f32 = PAD + lv.items[..i].iter().map(item_h).sum::<f32>();
+        let y: f32 = lv.top + lv.items[..i].iter().map(item_h).sum::<f32>();
         lv.y + (y * self.s) as i32
     }
 
@@ -349,19 +382,51 @@ impl Popup {
             }
             lv.dirty = false;
             any = true;
-            draw_level(&mut lv.ui, &lv.items, lv.hover, open_child);
+            let header = if li == 0 { self.header.as_ref() } else { None };
+            draw_level(&mut lv.ui, &lv.items, lv.hover, open_child, lv.top, lv.icons, header);
         }
         any
     }
 }
 
-fn draw_level(ui: &mut Ui, items: &[MenuItem], hover: Option<usize>, open_child: Option<usize>) {
+/// An icon for a top-level menu item, by its label.
+fn glyph(label: &str) -> Option<&'static str> {
+    let l = label.to_lowercase();
+    let pick = |k: &str| l.starts_with(k);
+    Some(match () {
+        _ if pick("ask poko") => "spark",
+        _ if pick("powers") => "bolt",
+        _ if pick("come here") || pick("follow") || pick("turn into") => "paw",
+        _ if pick("play") || pick("stop playing") => "fish",
+        _ if pick("care") => "heart",
+        _ if pick("wear") => "shirt",
+        _ if pick("wellness") || pick("take a break") || pick("back to work") || pick("end break") => "leaf",
+        _ if pick("quick tools") => "wrench",
+        _ if pick("activity") => "bolt",
+        _ if pick("quiet") || pick("wake") => "moon",
+        _ if pick("hide") => "eye",
+        _ if pick("go back") => "home",
+        _ if pick("settings") => "gear",
+        _ if pick("quit") => "window",
+        _ => return None,
+    })
+}
+
+fn draw_level(ui: &mut Ui, items: &[MenuItem], hover: Option<usize>, open_child: Option<usize>, top: f32, icons: bool, header: Option<&Header>) {
     let (w, h) = (ui.w as f32 / ui.s, ui.h as f32 / ui.s);
     // the corners outside the rounded rect are cut away by the window shape
     ui.fill(BORDER);
     ui.rrect(0.0, 0.0, w, h, RADIUS, BORDER);
     ui.rrect(1.0, 1.0, w - 2.0, h - 2.0, RADIUS - 1.0, BG);
-    let mut y = PAD;
+    if let Some(hd) = header {
+        // her face, name and mood, like a contact card
+        ui.image(&hd.face, hd.size, 12.0, PAD + 6.0);
+        ui.text(&hd.title, 56.0, PAD + 9.0, 14.0, Weight::Semibold, TEXT);
+        ui.text(&hd.sub, 56.0, PAD + 27.0, 11.5, Weight::Regular, SEC);
+        ui.hline(12.0, top - 5.0, w - 24.0, LINE);
+    }
+    let lead = if icons { ICON_COL } else { 0.0 };
+    let mut y = top;
     for (i, it) in items.iter().enumerate() {
         if it.separator {
             ui.hline(12.0, y + SEP / 2.0, w - 24.0, LINE);
@@ -381,7 +446,12 @@ fn draw_level(ui: &mut Ui, items: &[MenuItem], hover: Option<usize>, open_child:
             ui.seg((PAD + 6.0, y + 12.5), (PAD + 9.0, y + 15.5), 1.6, fg);
             ui.seg((PAD + 9.0, y + 15.5), (PAD + 14.5, y + 8.5), 1.6, fg);
         }
-        ui.text_mid(&it.label, PAD + 19.0, y, ROW, FONT, Weight::Regular, fg);
+        if icons {
+            if let Some(g) = glyph(&it.label) {
+                crate::ui::icon(ui, g, PAD + 19.0 + 6.0, y + ROW / 2.0, 6.0, if hot { 0xffffff } else if it.enabled { ICON } else { DIM });
+            }
+        }
+        ui.text_mid(&it.label, PAD + 19.0 + lead, y, ROW, FONT, Weight::Regular, fg);
         let mut right = w - PAD - 10.0;
         if !it.children.is_empty() {
             let (cx, cy) = (right - 2.0, y + ROW / 2.0);
@@ -494,6 +564,7 @@ mod preview {
         let mut b = crate::brain::Brain::for_preview();
         let items = b.menu_tree(1_000_000.0);
         let mut p = Popup::new(items, (20, 20), (0, 0, 900, 900), 2.0, 0.0);
+        p.set_header(b.menu_header(2.0));
         let play = p.levels[0].items.iter().position(|i| i.label == "Play").unwrap();
         let y = p.row_top(0, play) + 10;
         p.motion(p.levels[0].x + 30, y);

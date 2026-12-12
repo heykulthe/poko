@@ -160,17 +160,22 @@ impl AiConfig {
             "high" => Effort::High,
             _ => Effort::Low,
         };
-        if !get("region").is_empty() {
-            c.region = get("region");
-        }
         c.base_url = get("base_url");
         c.aws_profile = get("aws_profile");
+        if !get("region").is_empty() {
+            c.region = get("region");
+        } else if let Some(r) = super::sigv4::profile_region((!c.aws_profile.is_empty()).then_some(c.aws_profile.as_str())) {
+            c.region = r;
+        }
         c.screen_ok = get("screen_ok") == "true";
         c.monthly_cap = get("monthly_token_cap").parse().unwrap_or(0);
         c
     }
 
     pub fn save(&self) {
+        if cfg!(test) {
+            return; // tests never touch your real ai.txt
+        }
         let style = match self.style {
             Style::CaveCat => "cavecat",
             Style::Chatty => "chatty",

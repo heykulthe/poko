@@ -46,7 +46,7 @@ fn pose_for(face: Face, wear: cat::Wear, pack: u8, dog: bool) -> Pose {
     p
 }
 
-type Key = (Face, usize, u8, u32, bool, bool, String, u8);
+type Key = (Face, usize, u8, u32, bool, bool, String, u8, bool);
 
 fn cache() -> &'static Mutex<HashMap<Key, Pfp>> {
     static C: OnceLock<Mutex<HashMap<Key, Pfp>>> = OnceLock::new();
@@ -55,12 +55,21 @@ fn cache() -> &'static Mutex<HashMap<Key, Pfp>> {
 
 /// Poko's face at `size` px, for her current look (`wear` = her outfit).
 pub fn poko(face: Face, size: usize, wear: cat::Wear, pack: u8) -> Pfp {
+    badge(face, size, wear, pack, false)
+}
+
+/// Her app icon: the face on a rounded-square tile (macOS-style squircle with margin).
+pub fn app_icon(size: usize, wear: cat::Wear, pack: u8) -> Pfp {
+    badge(Face::Happy, size, wear, pack, true)
+}
+
+fn badge(face: Face, size: usize, wear: cat::Wear, pack: u8, tile: bool) -> Pfp {
     let size = size.clamp(8, 1024);
-    let key: Key = (face, size, art::coat(), art::custom_key(), art::is_dog(), art::is_comic(), wear.key().to_string(), pack);
+    let key: Key = (face, size, art::coat(), art::custom_key(), art::is_dog(), art::is_comic(), wear.key().to_string(), pack, tile);
     if let Some(p) = cache().lock().unwrap().get(&key) {
         return p.clone();
     }
-    let pfp = render(face, size, wear, pack);
+    let pfp = render(face, size, wear, pack, tile);
     let mut c = cache().lock().unwrap();
     if c.len() > 64 {
         c.clear();
@@ -69,7 +78,7 @@ pub fn poko(face: Face, size: usize, wear: cat::Wear, pack: u8) -> Pfp {
     pfp
 }
 
-fn render(face: Face, size: usize, wear: cat::Wear, pack: u8) -> Pfp {
+fn render(face: Face, size: usize, wear: cat::Wear, pack: u8, tile: bool) -> Pfp {
     // render big enough to supersample 2x, then box-filter down
     let pose = pose_for(face, wear, pack, art::is_dog());
     let (lw, lh, cx, ground) = (80usize, 90usize, 40i32, 86i32);
@@ -83,7 +92,7 @@ fn render(face: Face, size: usize, wear: cat::Wear, pack: u8) -> Pfp {
     // crop a square around the face (a little above centre: ears and hats)
     let cxp = (head.x as f32 + 0.5) * d as f32;
     let cyp = (head.y as f32 - half * 0.18) * d as f32;
-    let side = half * 2.0 * d as f32;
+    let side = half * 2.0 * d as f32 * if tile { 1.14 } else { 1.0 };
     let (x0, y0) = (cxp - side / 2.0, cyp - side / 2.0);
     let mut px = vec![0u32; size * size];
     let r = size as f32 / 2.0;
@@ -91,9 +100,16 @@ fn render(face: Face, size: usize, wear: cat::Wear, pack: u8) -> Pfp {
     let (top, bot) = if art::is_dog() { ([0xff, 0xf1, 0xd9], [0xff, 0xd8, 0xa8]) } else { ([0xff, 0xf0, 0xe0], [0xff, 0xcf, 0xa3]) };
     for y in 0..size {
         for x in 0..size {
-            // coverage of the circle (anti-aliased edge)
+            // coverage of the badge shape (anti-aliased edge)
             let (dx, dy) = (x as f32 + 0.5 - r, y as f32 + 0.5 - r);
-            let cov = (r - (dx * dx + dy * dy).sqrt() + 0.5).clamp(0.0, 1.0);
+            let cov = if tile {
+                // superellipse |x|^5 + |y|^5 = 1 inside a ~9% margin
+                let rr = r * 0.90;
+                let f = ((dx.abs() / rr).powi(5) + (dy.abs() / rr).powi(5)).powf(0.2);
+                ((1.0 - f) * rr + 0.5).clamp(0.0, 1.0)
+            } else {
+                (r - (dx * dx + dy * dy).sqrt() + 0.5).clamp(0.0, 1.0)
+            };
             if cov <= 0.0 {
                 continue;
             }

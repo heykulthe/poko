@@ -9,19 +9,19 @@ use crate::ui::{icon, Ui};
 pub const PW: usize = 760;
 pub const PH: usize = 520;
 
-// macOS light palette
-const SIDEBAR: u32 = 0xe9e9ee;
-const SIDE_LINE: u32 = 0xd6d6db;
-const BG: u32 = 0xf5f5f7;
-const CARD: u32 = 0xffffff;
-const BORDER: u32 = 0xe3e3e8;
+// macOS System Settings (light)
+const SIDEBAR: u32 = 0xecebef;
+const SIDE_LINE: u32 = 0xd9d9dd;
+const BG: u32 = 0xffffff;
+const CARD: u32 = 0xf6f6f8;
+const BORDER: u32 = 0xe4e4e8;
 const TEXT: u32 = 0x1d1d1f;
 const SEC: u32 = 0x86868b;
 const ACCENT: u32 = 0x007aff;
 const GREEN: u32 = 0x34c759;
 const RED: u32 = 0xff3b30;
-const FILL: u32 = 0xe8e8ed;
-const HOVER: u32 = 0xf2f2f7;
+const FILL: u32 = 0xe9e9ed;
+const HOVER: u32 = 0xeeeef1;
 
 const CX: f32 = 228.0;
 const CW: f32 = 504.0;
@@ -64,55 +64,70 @@ pub const TAB_CLIP: usize = 1;
 
 const TABS: [(&str, &str, u32); 9] = [
     ("Home", "home", 0x007aff),
-    ("Clipboard", "doc", 0xaf52de),
-    ("Memory", "spark", 0xffcc00),
+    ("Clipboard", "clip", 0xaf52de),
+    ("Memory", "spark", 0xff9f0a),
     ("Wellness", "heart", 0xff2d55),
-    ("Quick tools", "bolt", 0x5856d6),
-    ("Appearance", "brush", 0x30b0c7),
-    ("AI", "eye", 0x34c759),
+    ("Quick tools", "wrench", 0x5856d6),
+    ("Appearance", "shirt", 0x30b0c7),
+    ("AI", "chip", 0x34c759),
     ("Settings", "gear", 0x8e8e93),
-    ("Shortcuts", "text", 0x636366),
+    ("Shortcuts", "key", 0x636366),
 ];
 
+/// A grouped box (System Settings' inset group).
 fn card(ui: &mut Ui, x: f32, y: f32, w: f32, h: f32) {
-    ui.shadow(x, y, w, h, 12.0, 6.0, 0.05);
-    ui.rrect(x, y, w, h, 12.0, CARD);
-    ui.rstroke(x, y, w, h, 12.0, BORDER, 1.0);
+    ui.rrect(x, y, w, h, 10.0, CARD);
+    ui.rstroke(x, y, w, h, 10.0, BORDER, 1.0);
 }
 
+/// A macOS push button (white, hairline border), or the accent default button.
 fn button(ui: &mut Ui, st: &mut PanelState, label: &str, x: f32, y: f32, w: f32, primary: bool, act: Act) {
     let hov = st.hit((x, y, w, 28.0), Hit::Do(act));
-    let (bg, fg) = if primary { (if hov { 0x0066d6 } else { ACCENT }, 0xffffff) } else { (if hov { 0xdcdce2 } else { FILL }, TEXT) };
+    let (y, h) = (y + 2.0, 24.0);
     if primary {
-        ui.shadow(x, y, w, 28.0, 8.0, 3.0, 0.12);
+        ui.shadow(x, y, w, h, 6.0, 2.0, 0.14);
+        ui.rrect(x, y, w, h, 6.0, if hov { 0x0a6ee0 } else { ACCENT });
+    } else {
+        ui.shadow(x, y, w, h, 6.0, 1.5, 0.08);
+        ui.rrect(x, y, w, h, 6.0, if hov { 0xf0f0f3 } else { 0xffffff });
+        ui.rstroke(x, y, w, h, 6.0, 0xd2d2d7, 1.0);
     }
-    ui.rrect(x, y, w, 28.0, 8.0, bg);
-    let tw = ui.text_w(label, 13.0, Weight::Medium);
-    ui.text_mid(label, x + (w - tw) / 2.0, y, 28.0, 13.0, Weight::Medium, fg);
+    let tw = ui.text_w(label, 13.0, Weight::Regular);
+    ui.text_mid(label, x + (w - tw) / 2.0, y, h, 13.0, Weight::Regular, if primary { 0xffffff } else { TEXT });
 }
 
+/// A macOS switch: accent blue when on.
 fn switch(ui: &mut Ui, st: &mut PanelState, x: f32, y: f32, on: bool, act: Act) {
     st.hit((x - 4.0, y - 4.0, 50.0, 32.0), Hit::Do(act));
-    ui.rrect(x, y, 42.0, 24.0, 12.0, if on { GREEN } else { 0xe1e1e6 });
-    let kx = if on { x + 30.0 } else { x + 12.0 };
-    ui.shadow(kx - 10.0, y + 2.0, 20.0, 20.0, 10.0, 2.0, 0.18);
-    ui.circle(kx, y + 12.0, 10.0, 0xffffff);
+    let (x, y) = (x + 4.0, y + 2.0);
+    ui.rrect(x, y, 38.0, 22.0, 11.0, if on { ACCENT } else { 0xe1e1e5 });
+    if !on {
+        ui.rstroke(x, y, 38.0, 22.0, 11.0, 0xd3d3d8, 1.0);
+    }
+    let kx = if on { x + 27.0 } else { x + 11.0 };
+    ui.shadow(kx - 9.0, y + 2.0, 18.0, 18.0, 9.0, 1.5, 0.22);
+    ui.circle(kx, y + 11.0, 9.0, 0xffffff);
 }
 
+/// A macOS segmented control.
 fn segmented(ui: &mut Ui, st: &mut PanelState, x: f32, y: f32, w: f32, items: &[(&str, Act)], sel: usize) {
-    ui.rrect(x, y, w, 28.0, 8.0, FILL);
+    let (y, h) = (y + 2.0, 24.0);
+    ui.rrect(x, y, w, h, 7.0, FILL);
     let iw = w / items.len() as f32;
     for (i, (label, act)) in items.iter().enumerate() {
         let bx = x + i as f32 * iw;
-        let hov = st.hit((bx, y, iw, 28.0), Hit::Do(*act));
+        let hov = st.hit((bx, y - 2.0, iw, 28.0), Hit::Do(*act));
         if i == sel {
-            ui.shadow(bx + 2.0, y + 2.0, iw - 4.0, 24.0, 6.0, 2.0, 0.12);
-            ui.rrect(bx + 2.0, y + 2.0, iw - 4.0, 24.0, 6.0, 0xffffff);
+            ui.shadow(bx + 2.0, y + 2.0, iw - 4.0, h - 4.0, 5.0, 1.5, 0.16);
+            ui.rrect(bx + 2.0, y + 2.0, iw - 4.0, h - 4.0, 5.0, 0xffffff);
         } else if hov {
-            ui.rrect(bx + 2.0, y + 2.0, iw - 4.0, 24.0, 6.0, 0xdedee4);
+            ui.rrect(bx + 2.0, y + 2.0, iw - 4.0, h - 4.0, 5.0, 0xdfdfe4);
+        } else if i > 0 && i != sel + 1 {
+            // hairline dividers between unselected segments
+            ui.rrect(bx, y + 6.0, 1.0, h - 12.0, 0.0, 0xcfcfd4);
         }
-        let tw = ui.text_w(label, 12.5, Weight::Medium);
-        ui.text_mid(label, bx + (iw - tw) / 2.0, y, 28.0, 12.5, Weight::Medium, TEXT);
+        let tw = ui.text_w(label, 12.5, Weight::Regular);
+        ui.text_mid(label, bx + (iw - tw) / 2.0, y, h, 12.5, Weight::Regular, TEXT);
     }
 }
 
@@ -122,17 +137,16 @@ fn bar(ui: &mut Ui, x: f32, y: f32, w: f32, v: f32, c: u32) {
     ui.rrect(x, y, fw, 8.0, 4.0, c);
 }
 
-/// A tile: icon circle + title + subtitle.
+/// A tile: icon square + title + subtitle.
 fn tile(ui: &mut Ui, st: &mut PanelState, x: f32, y: f32, w: f32, t: &(&str, String, &str, u32, Act)) {
     let (title, sub, ic, col, act) = t;
     let hov = st.hit((x, y, w, 56.0), Hit::Do(*act));
-    ui.shadow(x, y, w, 56.0, 12.0, 5.0, if hov { 0.09 } else { 0.04 });
-    ui.rrect(x, y, w, 56.0, 12.0, if hov { HOVER } else { CARD });
-    ui.rstroke(x, y, w, 56.0, 12.0, BORDER, 1.0);
-    ui.circle(x + 26.0, y + 28.0, 15.0, *col);
+    ui.rrect(x, y, w, 56.0, 10.0, if hov { HOVER } else { CARD });
+    ui.rstroke(x, y, w, 56.0, 10.0, BORDER, 1.0);
+    ui.rrect(x + 12.0, y + 14.0, 28.0, 28.0, 7.0, *col);
     icon(ui, ic, x + 26.0, y + 28.0, 9.0, 0xffffff);
-    ui.text(title, x + 49.0, y + 11.0, 13.0, Weight::Semibold, TEXT);
-    ui.text(sub, x + 49.0, y + 30.0, 11.0, Weight::Regular, SEC);
+    ui.text(title, x + 50.0, y + 11.0, 13.0, Weight::Semibold, TEXT);
+    ui.text(sub, x + 50.0, y + 30.0, 11.0, Weight::Regular, SEC);
 }
 
 pub(super) fn titlecase(s: &str) -> String {
@@ -168,36 +182,34 @@ impl Brain {
     pub fn panel_render(&self, ui: &mut Ui, st: &mut PanelState, now: f64) {
         st.hits.clear();
         ui.fill(BG);
-        // ---------------- sidebar
+        // ---------------- sidebar (System Settings: profile, then grouped panes)
         ui.rrect(0.0, 0.0, 200.0, PH as f32, 0.0, SIDEBAR);
         ui.rrect(200.0, 0.0, 1.0, PH as f32, 0.0, SIDE_LINE);
-        ui.shadow(16.0, 16.0, 56.0, 56.0, 14.0, 4.0, 0.08);
-        ui.rrect(16.0, 16.0, 56.0, 56.0, 14.0, 0xffffff);
-        let mut face = self.pose();
-        face.body = Body::Sit;
-        face.dy = 0;
-        face.squash = 1.0;
-        face.paws = Paws::Down;
-        self.poko_preview(ui, 44.0, 78.0, 1.0, Some(face));
-        ui.rrect(14.0, 72.0, 60.0, 12.0, 0.0, SIDEBAR);
+        let pose = self.pose();
+        let pfp = crate::pfp::poko(crate::pfp::Face::Happy, (42.0 * ui.s) as usize, pose.wear, pose.pack);
+        ui.image(&pfp.px, pfp.size, 14.0, 16.0);
         let lv = self.level();
-        ui.text("Poko", 84.0, 22.0, 17.0, Weight::Semibold, TEXT);
+        ui.text("Poko", 64.0, 19.0, 14.0, Weight::Semibold, TEXT);
         let kind = if self.is_dog() { "Corgi" } else { "Ginger cat" };
-        ui.text(kind, 84.0, 44.0, 12.0, Weight::Regular, SEC);
-        ui.text(&format!("Level {lv} · {}", titlecase(TITLES[(lv - 1) as usize])), 84.0, 60.0, 11.5, Weight::Medium, ACCENT);
-
+        ui.text(&format!("{kind} · Level {lv}"), 64.0, 37.0, 11.0, Weight::Regular, SEC);
+        ui.text(&titlecase(TITLES[(lv - 1) as usize]), 64.0, 51.0, 11.0, Weight::Medium, ACCENT);
+        let mut y = 80.0;
         for (i, (name, ic, col)) in TABS.iter().enumerate() {
-            let y = 100.0 + i as f32 * 34.0;
-            let hov = st.hit((10.0, y, 180.0, 30.0), Hit::Tab(i));
+            // a little gap between groups, like macOS
+            if matches!(i, 3 | 6 | 7) {
+                y += 10.0;
+            }
+            let hov = st.hit((10.0, y, 180.0, 28.0), Hit::Tab(i));
             let sel = st.tab == i;
             if sel {
-                ui.rrect(10.0, y, 180.0, 30.0, 7.0, ACCENT);
+                ui.rrect(10.0, y, 180.0, 28.0, 6.0, ACCENT);
             } else if hov {
-                ui.rrect(10.0, y, 180.0, 30.0, 7.0, 0xdcdce2);
+                ui.rrect(10.0, y, 180.0, 28.0, 6.0, 0xdcdbe0);
             }
-            ui.rrect(18.0, y + 4.0, 22.0, 22.0, 6.0, *col);
-            icon(ui, ic, 29.0, y + 15.0, 7.0, 0xffffff);
-            ui.text_mid(name, 50.0, y, 30.0, 13.5, Weight::Medium, if sel { 0xffffff } else { TEXT });
+            ui.rrect(18.0, y + 4.0, 20.0, 20.0, 5.0, *col);
+            icon(ui, ic, 28.0, y + 14.0, 6.5, 0xffffff);
+            ui.text_mid(name, 47.0, y, 28.0, 13.0, Weight::Regular, if sel { 0xffffff } else { TEXT });
+            y += 30.0;
         }
         ui.hline(16.0, PH as f32 - 58.0, 168.0, SIDE_LINE);
         ui.text(&self.status_short(now), 18.0, PH as f32 - 46.0, 12.0, Weight::Medium, TEXT);
@@ -222,8 +234,14 @@ impl Brain {
             7 => ("Settings", "Breaks, reminders and behaviour."),
             _ => ("Shortcuts", "Talk to her and play, without any menus."),
         };
-        ui.text(title, CX, 22.0, 24.0, Weight::Semibold, TEXT);
-        ui.text(sub, CX, 54.0, 13.0, Weight::Regular, SEC);
+        // toolbar: back/forward chevrons and the pane title, then what it's for
+        for (k, cx) in [(0, CX + 6.0), (1, CX + 26.0)] {
+            let d = if k == 0 { 1.0 } else { -1.0 };
+            ui.seg((cx + 2.5 * d, 18.0), (cx - 2.5 * d, 24.0), 1.6, 0xb8b8bd);
+            ui.seg((cx - 2.5 * d, 24.0), (cx + 2.5 * d, 30.0), 1.6, 0xb8b8bd);
+        }
+        ui.text(title, CX + 44.0, 15.0, 15.0, Weight::Semibold, TEXT);
+        ui.text(sub, CX, 50.0, 12.0, Weight::Regular, SEC);
         match st.tab {
             0 => self.page_home(ui, st, now),
             1 => self.page_clip(ui, st),
@@ -231,7 +249,7 @@ impl Brain {
             3 => self.page_well(ui, st),
             4 => self.page_tools(ui, st),
             5 => self.page_look(ui, st, now),
-            6 => self.page_ai(ui, st),
+            6 => self.page_ai(ui, st, now),
             7 => self.page_settings(ui, st),
             _ => self.page_keys(ui),
         }
@@ -239,70 +257,128 @@ impl Brain {
 
     // ---------------------------------------------------------------- AI settings
 
-    fn page_ai(&self, ui: &mut Ui, st: &mut PanelState) {
+    fn page_ai(&self, ui: &mut Ui, st: &mut PanelState, now: f64) {
         use crate::agent::config::Style;
         use crate::agent::llm::Effort;
+        use crate::agent::usage;
         let ai = &self.powers.ai;
-        card(ui, CX, 84.0, CW, 118.0);
-        ui.text("Brain", CX + 16.0, 96.0, 13.0, Weight::Semibold, TEXT);
+        // ---- brain picker
+        card(ui, CX, 70.0, CW, 104.0);
+        ui.text("Brain", CX + 16.0, 80.0, 13.0, Weight::Semibold, TEXT);
         let provs = crate::brain::powers::PROVIDERS;
         for (i, (label, v)) in provs.iter().enumerate() {
             let (col, row) = (i % 5, i / 5);
-            let (x, y) = (CX + 16.0 + col as f32 * 95.0, 120.0 + row as f32 * 34.0);
+            let (x, y) = (CX + 16.0 + col as f32 * 95.0, 102.0 + row as f32 * 34.0);
             let sel = ai.provider == *v;
             let hov = st.hit((x, y, 89.0, 28.0), Hit::Do(Act::AiProvider(i as u8)));
-            ui.rrect(x, y, 89.0, 28.0, 8.0, if sel { ACCENT } else if hov { 0xdcdce2 } else { FILL });
+            if sel {
+                ui.rrect(x, y, 89.0, 28.0, 7.0, ACCENT);
+            } else {
+                ui.rrect(x, y, 89.0, 28.0, 7.0, if hov { 0xf0f0f3 } else { 0xffffff });
+                ui.rstroke(x, y, 89.0, 28.0, 7.0, 0xdcdce1, 1.0);
+            }
             let ready = self.provider_ready(v);
-            ui.circle(x + 10.0, y + 14.0, 3.0, if ready { GREEN } else { 0xc7c7cc });
-            ui.text_mid(label, x + 18.0, y, 28.0, 11.5, Weight::Medium, if sel { 0xffffff } else { TEXT });
+            ui.circle(x + 11.0, y + 14.0, 3.0, if sel { 0xffffff } else if ready { GREEN } else { 0xc7c7cc });
+            ui.text_mid(label, x + 19.0, y, 28.0, 11.5, Weight::Medium, if sel { 0xffffff } else { TEXT });
         }
-        ui.text(&format!("Now using: {}", self.brain_label()), CX + 16.0, 186.0 - 4.0, 11.5, Weight::Regular, SEC);
 
-        card(ui, CX, 212.0, CW, 76.0);
+        // ---- connection: what she uses, the key, and a real test
+        let y0 = 184.0;
+        card(ui, CX, y0, CW, 120.0);
+        ui.text_mid("Using", CX + 16.0, y0, 40.0, 13.0, Weight::Regular, TEXT);
+        let model = if ai.model.is_empty() { "default model".to_string() } else { ai.model.clone() };
+        let using = format!("{} · {model}", self.brain_label());
+        let uw = ui.text_w(&using, 12.0, Weight::Regular);
+        ui.text_mid(&using, CX + CW - 110.0 - uw, y0, 40.0, 12.0, Weight::Regular, SEC);
+        button(ui, st, "ai.txt…", CX + CW - 96.0, y0 + 6.0, 80.0, false, Act::AiOpenFile);
+        ui.hline(CX + 16.0, y0 + 40.0, CW - 32.0, BORDER);
         match self.key_slot() {
             Some(slot) => {
                 let k = crate::agent::config::key(slot);
-                ui.text(&format!("API key ({slot})"), CX + 16.0, 224.0, 13.0, Weight::Semibold, TEXT);
-                let shown = k.as_deref().map(crate::agent::config::masked).unwrap_or_else(|| "not set. Copy your key, then press Paste".into());
-                ui.text(&shown, CX + 16.0, 246.0, 12.0, Weight::Regular, SEC);
-                button(ui, st, "Paste key", CX + CW - 196.0, 228.0, 96.0, true, Act::AiPasteKey);
-                button(ui, st, "Remove", CX + CW - 92.0, 228.0, 76.0, false, Act::AiClearKey);
+                let shown = k.as_deref().map(crate::agent::config::masked).unwrap_or_else(|| "not set: copy your key, then Paste".into());
+                ui.text_mid(&format!("API key ({slot})"), CX + 16.0, y0 + 40.0, 40.0, 13.0, Weight::Regular, TEXT);
+                ui.text_mid(&shown, CX + 150.0, y0 + 40.0, 40.0, 12.0, Weight::Regular, SEC);
+                button(ui, st, "Paste key", CX + CW - 186.0, y0 + 46.0, 90.0, true, Act::AiPasteKey);
+                button(ui, st, "Remove", CX + CW - 90.0, y0 + 46.0, 74.0, false, Act::AiClearKey);
             }
             None => {
                 let msg = match self.resolved_brain().as_deref() {
                     Some(p) if p.ends_with("-cli") => "Uses your own login for that tool. Nothing to paste.",
+                    Some("bedrock") => "Uses your AWS login (aws login / SSO / profile). Nothing to paste.",
                     _ if ai.provider == "off" => "Her agent brain is off. Pet things still work.",
-                    _ => "Nothing connected yet: pick Claude, GPT, Gemini or Bedrock and paste a key, or install the claude CLI.",
+                    _ => "Pick Claude, GPT, Gemini or Bedrock and paste a key, or install the claude CLI.",
                 };
-                ui.text("Connection", CX + 16.0, 224.0, 13.0, Weight::Semibold, TEXT);
-                ui.text(msg, CX + 16.0, 248.0, 12.0, Weight::Regular, SEC);
+                ui.text_mid(msg, CX + 16.0, y0 + 40.0, 40.0, 12.0, Weight::Regular, SEC);
             }
         }
+        ui.hline(CX + 16.0, y0 + 80.0, CW - 32.0, BORDER);
+        let (dot, line) = match &self.powers.test {
+            None => (0xc7c7cc, "Check she can think: one tiny request".to_string()),
+            Some((t0, None, _, _)) => (0xff9f0a, format!("Testing… {:.0}s", (now - t0).max(0.0))),
+            Some((_, Some(Ok(r)), took, m)) => {
+                let r: String = r.replace('\n', " ").chars().take(60).collect();
+                (GREEN, format!("Works · {took:.1}s · {} · “{r}”", if m.is_empty() { "ok" } else { m.as_str() }))
+            }
+            Some((_, Some(Err(e)), _, _)) => (RED, format!("Failed: {}", e.chars().take(70).collect::<String>())),
+        };
+        ui.circle(CX + 22.0, y0 + 100.0, 4.0, dot);
+        let mut l = line;
+        while ui.text_w(&l, 12.0, Weight::Regular) > CW - 150.0 && l.chars().count() > 4 {
+            l.pop();
+        }
+        ui.text_mid(&l, CX + 34.0, y0 + 80.0, 40.0, 12.0, Weight::Regular, if dot == RED { RED } else { TEXT });
+        button(ui, st, "Test", CX + CW - 90.0, y0 + 86.0, 74.0, false, Act::AiTest);
 
-        card(ui, CX, 298.0, CW, 168.0);
-        ui.text_mid("Voice", CX + 16.0, 306.0, 28.0, 13.0, Weight::Medium, TEXT);
+        // ---- usage
+        let y1 = 314.0;
+        card(ui, CX, y1, CW, 74.0);
+        let u = &self.powers.usage;
+        let (day, month) = self.usage_keys(now);
+        let today = if u.day == day { u.today } else { usage::Tally::default() };
+        let this_month = if u.month == month { u.this_month } else { usage::Tally::default() };
+        let cols = [("Today", today), ("This month", this_month), ("All time", u.all_time)];
+        for (i, (label, t)) in cols.iter().enumerate() {
+            let x = CX + 16.0 + i as f32 * 118.0;
+            ui.text(label, x, y1 + 10.0, 11.0, Weight::Medium, SEC);
+            ui.text(&format!("{} tokens", usage::short(t.tokens())), x, y1 + 26.0, 15.0, Weight::Semibold, TEXT);
+            ui.text(&format!("{} reqs · {}", t.reqs, usage::dollars(t.cost)), x, y1 + 48.0, 11.0, Weight::Regular, SEC);
+        }
+        let cap = ai.monthly_cap;
+        let cx = CX + 16.0 + 3.0 * 118.0;
+        ui.text("Monthly cap", cx, y1 + 10.0, 11.0, Weight::Medium, SEC);
+        if cap == 0 {
+            ui.text("None", cx, y1 + 26.0, 15.0, Weight::Semibold, TEXT);
+            ui.text("set in ai.txt", cx, y1 + 48.0, 11.0, Weight::Regular, SEC);
+        } else {
+            let used = this_month.tokens() as f32 / cap as f32;
+            ui.text(&usage::short(cap), cx, y1 + 26.0, 15.0, Weight::Semibold, if used >= 1.0 { RED } else { TEXT });
+            bar(ui, cx, y1 + 52.0, CW - (cx - CX) - 16.0, used * 100.0, if used >= 0.9 { RED } else { ACCENT });
+        }
+
+        // ---- how she talks and thinks
+        let y2 = 398.0;
+        card(ui, CX, y2, CW, 110.0);
+        ui.text_mid("Voice", CX + 16.0, y2, 36.0, 13.0, Weight::Regular, TEXT);
         let style = match ai.style {
             Style::CaveCat => 0,
             Style::Chatty => 1,
             Style::Plain => 2,
         };
-        segmented(ui, st, CX + 170.0, 306.0, 318.0, &[("Cave-cat", Act::AiStyle(0)), ("Chatty", Act::AiStyle(1)), ("Plain", Act::AiStyle(2))], style);
-        ui.text_mid("Thinking", CX + 16.0, 342.0, 28.0, 13.0, Weight::Medium, TEXT);
+        segmented(ui, st, CX + 200.0, y2 + 4.0, 288.0, &[("Cave-cat", Act::AiStyle(0)), ("Chatty", Act::AiStyle(1)), ("Plain", Act::AiStyle(2))], style);
+        ui.hline(CX + 16.0, y2 + 36.0, CW - 32.0, BORDER);
+        ui.text_mid("Thinking", CX + 16.0, y2 + 36.0, 36.0, 13.0, Weight::Regular, TEXT);
         let eff = match ai.effort {
             Effort::Low => 0,
             Effort::Medium => 1,
             Effort::High => 2,
         };
-        segmented(ui, st, CX + 170.0, 342.0, 318.0, &[("Quick", Act::AiEffort(0)), ("Balanced", Act::AiEffort(1)), ("Deep", Act::AiEffort(2))], eff);
-        ui.text("Let her see my screen & clipboard without asking", CX + 16.0, 386.0, 12.5, Weight::Medium, TEXT);
-        switch(ui, st, CX + CW - 62.0, 380.0, ai.screen_ok, Act::AiScreenOk);
-        let (i, o) = self.powers.tokens;
-        ui.text(&format!("This session: {} tokens in, {} out", i, o), CX + 16.0, 424.0, 11.5, Weight::Regular, SEC);
-        button(ui, st, "Test", CX + CW - 216.0, 418.0, 70.0, false, Act::AiTest);
-        button(ui, st, "More (ai.txt)…", CX + CW - 140.0, 418.0, 124.0, false, Act::AiOpenFile);
+        segmented(ui, st, CX + 200.0, y2 + 40.0, 288.0, &[("Quick", Act::AiEffort(0)), ("Balanced", Act::AiEffort(1)), ("Deep", Act::AiEffort(2))], eff);
+        ui.hline(CX + 16.0, y2 + 72.0, CW - 32.0, BORDER);
+        ui.text_mid("See my screen & clipboard without asking", CX + 16.0, y2 + 72.0, 38.0, 13.0, Weight::Regular, TEXT);
+        switch(ui, st, CX + CW - 62.0, y2 + 79.0, ai.screen_ok, Act::AiScreenOk);
     }
 
-    fn status_short(&self, now: f64) -> String {
+    pub(super) fn status_short(&self, now: f64) -> String {
         if self.attn_since.is_some() {
             "Break time!".into()
         } else if let Some(u) = self.break_until {
@@ -646,8 +722,9 @@ impl Brain {
                 ui.hline(CX + 20.0, y + 44.0, CW - 40.0, BORDER);
             }
         }
-        card(ui, CX, 360.0, CW, 96.0);
-        ui.text_mid("Remind me every", CX + 20.0, 360.0, 48.0, 13.0, Weight::Medium, TEXT);
+        let g2 = 84.0 + rows.len() as f32 * 44.0 + 18.0;
+        card(ui, CX, g2, CW, 96.0);
+        ui.text_mid("Remind me every", CX + 20.0, g2, 48.0, 13.0, Weight::Medium, TEXT);
         let every = match self.cfg.break_every_min as i32 {
             0..=22 => 0,
             23..=27 => 1,
@@ -659,7 +736,7 @@ impl Brain {
             ui,
             st,
             CX + 164.0,
-            370.0,
+            g2 + 10.0,
             320.0,
             &[
                 ("20–25", Act::SetEvery(0)),
@@ -670,8 +747,8 @@ impl Brain {
             ],
             every,
         );
-        ui.hline(CX + 20.0, 408.0, CW - 40.0, BORDER);
-        ui.text_mid("Break length", CX + 20.0, 408.0, 48.0, 13.0, Weight::Medium, TEXT);
+        ui.hline(CX + 20.0, g2 + 48.0, CW - 40.0, BORDER);
+        ui.text_mid("Break length", CX + 20.0, g2 + 48.0, 48.0, 13.0, Weight::Medium, TEXT);
         let len = match self.cfg.break_length as i32 {
             0..=3 => 0,
             4..=7 => 1,
@@ -682,17 +759,21 @@ impl Brain {
             ui,
             st,
             CX + 164.0,
-            418.0,
+            g2 + 58.0,
             320.0,
             &[("3 min", Act::SetLen(0)), ("5 min", Act::SetLen(1)), ("10 min", Act::SetLen(2)), ("15 min", Act::SetLen(3))],
             len,
         );
-        button(ui, st, "Call her home", CX, 472.0, 140.0, false, Act::Home);
-        button(ui, st, "Hide 30 min", CX + 148.0, 472.0, 120.0, false, Act::Hide30);
-        let hov = st.hit((CX + CW - 120.0, 472.0, 120.0, 28.0), Hit::Do(Act::Quit));
-        ui.rrect(CX + CW - 120.0, 472.0, 120.0, 28.0, 8.0, if hov { 0xffd9d6 } else { FILL });
-        let tw = ui.text_w("Quit Poko", 13.0, Weight::Medium);
-        ui.text_mid("Quit Poko", CX + CW - 120.0 + (120.0 - tw) / 2.0, 472.0, 28.0, 13.0, Weight::Medium, RED);
+        let by = g2 + 96.0 + 16.0;
+        button(ui, st, "Call her home", CX, by, 130.0, false, Act::Home);
+        button(ui, st, "Hide 30 min", CX + 140.0, by, 120.0, false, Act::Hide30);
+        // destructive: a push button with red text
+        let hov = st.hit((CX + CW - 110.0, by, 110.0, 28.0), Hit::Do(Act::Quit));
+        ui.shadow(CX + CW - 110.0, by + 2.0, 110.0, 24.0, 6.0, 1.5, 0.08);
+        ui.rrect(CX + CW - 110.0, by + 2.0, 110.0, 24.0, 6.0, if hov { 0xfff0ef } else { 0xffffff });
+        ui.rstroke(CX + CW - 110.0, by + 2.0, 110.0, 24.0, 6.0, 0xd2d2d7, 1.0);
+        let tw = ui.text_w("Quit Poko", 13.0, Weight::Regular);
+        ui.text_mid("Quit Poko", CX + CW - 110.0 + (110.0 - tw) / 2.0, by + 2.0, 24.0, 13.0, Weight::Regular, RED);
     }
 
     /// Returns true if something was clicked.
@@ -746,4 +827,28 @@ pub(super) fn wrap_px(ui: &Ui, text: &str, size: f32, maxw: f32) -> Vec<String> 
         out.push(String::new());
     }
     out
+}
+
+#[cfg(test)]
+mod preview {
+    use super::*;
+    /// `POKO_PANEL_PNG=/tmp/panel cargo test --release panel_preview` writes
+    /// /tmp/panel-<tab>.png for every tab.
+    #[test]
+    fn panel_preview() {
+        let Some(base) = std::env::var_os("POKO_PANEL_PNG") else { return };
+        let base = base.to_string_lossy().to_string();
+        let b = Brain::for_preview();
+        let now = b.now + 5.0;
+        for tab in 0..TABS.len() {
+            let mut st = PanelState { tab, ..Default::default() };
+            let mut ui = Ui::new(PW, PH, 1.5);
+            b.panel_render(&mut ui, &mut st, now);
+            let mut rgba = Vec::with_capacity(ui.px.len() * 4);
+            for &v in &ui.px {
+                rgba.extend_from_slice(&[(v >> 16) as u8, (v >> 8) as u8, v as u8, 255]);
+            }
+            std::fs::write(format!("{base}-{tab}.png"), crate::art::png(ui.w, ui.h, &rgba)).unwrap();
+        }
+    }
 }

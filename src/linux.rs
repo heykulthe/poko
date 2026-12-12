@@ -12,6 +12,7 @@ use x11rb::protocol::xfixes::{self, ConnectionExt as _};
 use x11rb::protocol::xinput::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::*;
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
@@ -48,6 +49,9 @@ pub struct Window {
     bar: Option<u32>,
     bar_grabbed: bool,
     bar_tries: u32,
+    bar_opened: Instant,
+    /// _NET_WM_ICON data (w, h, ARGB… for each size) for her own windows
+    icon: Vec<u32>,
     bar_prev32: Vec<u32>,
     bar_size: (usize, usize),
     keymap: Vec<[u32; 2]>,
@@ -151,6 +155,8 @@ impl Window {
             bar: None,
             bar_grabbed: false,
             bar_tries: 0,
+            bar_opened: Instant::now(),
+            icon: Vec::new(),
             bar_prev32: Vec::new(),
             bar_size: (0, 0),
             keymap: Vec::new(),
@@ -195,7 +201,9 @@ impl Window {
                         EventMask::EXPOSURE
                             | EventMask::BUTTON_PRESS
                             | EventMask::BUTTON_RELEASE
-                            | EventMask::POINTER_MOTION,
+                            | EventMask::POINTER_MOTION
+                            | EventMask::ENTER_WINDOW
+                            | EventMask::LEAVE_WINDOW,
                     ),
             )
             .map_err(|e| e.to_string())?;
@@ -293,14 +301,25 @@ impl Window {
                         out.push(Ev::PanelKey(k));
                     }
                 }
-                Event::KeyPress(e) if self.bar.is_some() => {
+                Event::KeyPress(e) if self.bar.is_some() && Some(e.event) == self.bar => {
                     if let Some(k) = self.translate_key(e.detail, u16::from(e.state)) {
                         out.push(Ev::BarKey(k));
                     }
                 }
+                Event::LeaveNotify(e) if e.event == self.win && e.mode == NotifyMode::NORMAL => out.push(Ev::PointerLeft(true)),
+                Event::EnterNotify(e) if e.event == self.win => out.push(Ev::PointerLeft(false)),
                 Event::FocusIn(e) if Some(e.event) == self.bar => {
                     // the window manager focused the chat: typing goes there
                     self.bar_grabbed = true;
+                }
+                Event::FocusOut(e) if Some(e.event) == self.bar => {
+                    // you clicked into another app: the chat steps aside (it never
+                    // keeps listening to keys meant for something else)
+                    let real = e.mode == NotifyMode::NORMAL && !matches!(e.detail, NotifyDetail::INFERIOR | NotifyDetail::POINTER);
+                    if real && self.bar_grabbed && self.bar_opened.elapsed() > Duration::from_millis(400) {
+                        self.bar_grabbed = false;
+                        out.push(Ev::BarBlur);
+                    }
                 }
                 Event::ButtonPress(e) if Some(e.event) == self.bar => {
                     if e.detail == 1 {
@@ -800,6 +819,27 @@ impl Window {
         if self.screen_wh.1 >= 1800 { 2.0 } else { 1.0 }
     }
 
+    /// Her face as the icon of her windows (taskbar, alt-tab, the Settings title bar).
+    pub fn set_app_icon(&mut self, icons: &[crate::pfp::Pfp]) {
+        self.icon.clear();
+        for p in icons {
+            self.icon.push(p.size as u32);
+            self.icon.push(p.size as u32);
+            self.icon.extend_from_slice(&p.px);
+        }
+    }
+
+    fn put_icon(&mut self, id: u32) {
+        if self.icon.is_empty() {
+            return;
+        }
+        let a = self.atom("_NET_WM_ICON");
+        // big icons can exceed one request: skip sizes until it fits
+        let max = self.max_req.saturating_sub(64) / 4;
+        let data: &[u32] = if self.icon.len() <= max { &self.icon } else { &self.icon[..self.icon.len().min(max)] };
+        let _ = self.conn.change_property32(PropMode::REPLACE, id, a, AtomEnum::CARDINAL, data);
+    }
+
     pub fn open_panel(&mut self, pw: usize, ph: usize) {
         if let Some(p) = self.panel {
             let _ = self.conn.configure_window(p, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
@@ -831,6 +871,7 @@ impl Window {
         let _ = self.conn.change_property8(PropMode::REPLACE, id, AtomEnum::WM_NAME, AtomEnum::STRING, b"Poko Control");
         let _ = self.conn.change_property8(PropMode::REPLACE, id, net_name, utf8, "Poko Control".as_bytes());
         let _ = self.conn.change_property8(PropMode::REPLACE, id, AtomEnum::WM_CLASS, AtomEnum::STRING, b"poko\0Poko\0");
+        self.put_icon(id);
         let protocols = self.atom("WM_PROTOCOLS");
         let del = self.atom("WM_DELETE_WINDOW");
         let _ = self.conn.change_property32(PropMode::REPLACE, id, protocols, AtomEnum::ATOM, &[del]);
@@ -1343,6 +1384,7 @@ impl Window {
         let _ = self.conn.change_property8(PropMode::REPLACE, id, AtomEnum::WM_NAME, AtomEnum::STRING, b"Poko chat");
         let _ = self.conn.change_property8(PropMode::REPLACE, id, net_name, utf8, "Poko chat".as_bytes());
         let _ = self.conn.change_property8(PropMode::REPLACE, id, AtomEnum::WM_CLASS, AtomEnum::STRING, b"poko-chat\0Poko\0");
+        self.put_icon(id);
         // a borderless dialog, kept above, out of the taskbar and switcher
         let (wtype, dialog) = (self.atom("_NET_WM_WINDOW_TYPE"), self.atom("_NET_WM_WINDOW_TYPE_DIALOG"));
         let _ = self.conn.change_property32(PropMode::REPLACE, id, wtype, AtomEnum::ATOM, &[dialog]);
@@ -1370,6 +1412,7 @@ impl Window {
         self.bar_size = (w, h);
         self.bar_grabbed = false;
         self.bar_tries = 0;
+        self.bar_opened = Instant::now();
         self.bar_prev32.clear();
         self.grab_bar_keyboard();
     }
@@ -1416,18 +1459,15 @@ impl Window {
         if self.bar_grabbed {
             return;
         }
+        // No XGrabKeyboard: an active grab steals every key from other X
+        // (XWayland) apps until it ends. Ask the window manager to focus us,
+        // a few times, and treat FocusIn as "typing comes here".
         self.bar_tries += 1;
-        let ok = self
-            .conn
-            .grab_keyboard(true, id, x11rb::CURRENT_TIME, GrabMode::ASYNC, GrabMode::ASYNC)
-            .ok()
-            .and_then(|c| c.reply().ok())
-            .map(|r| r.status == GrabStatus::SUCCESS)
-            .unwrap_or(false);
-        self.bar_grabbed = ok;
-        if ok {
-            let _ = self.conn.set_input_focus(InputFocus::PARENT, id, x11rb::CURRENT_TIME);
+        if self.bar_tries <= 12 && self.bar_tries % 3 == 0 {
+            self.activate(id);
         }
+        let focused = self.conn.get_input_focus().ok().and_then(|c| c.reply().ok()).map(|r| r.focus == id).unwrap_or(false);
+        self.bar_grabbed = focused;
         let _ = self.conn.flush();
     }
 
@@ -1462,7 +1502,6 @@ impl Window {
 
     pub fn close_bar(&mut self) {
         if let Some(id) = self.bar.take() {
-            let _ = self.conn.ungrab_keyboard(x11rb::CURRENT_TIME);
             let _ = self.conn.destroy_window(id);
             let _ = self.conn.flush();
         }
@@ -1490,6 +1529,7 @@ impl Window {
         }
         Some(match sym {
             0xff08 => Key::Back,
+            0xff09 => Key::Tab,
             0xff0d | 0xff8d => Key::Enter,
             0xff1b => Key::Esc,
             0xff52 => Key::Up,

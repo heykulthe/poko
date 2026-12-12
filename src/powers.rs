@@ -52,7 +52,13 @@ pub(super) struct Powers {
     /// full text of the last reply (for "more" / the chat window)
     pub last_reply: String,
     pub tokens: (u64, u64),
+    /// today / this month / all time (persisted, for the panel, /tokens and the cap)
+    pub usage: agent::usage::Ledger,
     pub started: f64,
+    /// the current run is the settings page's Test (kept out of the chat)
+    pub testing: bool,
+    /// last Test: (when started, Ok(reply)/Err(why), seconds, model)
+    pub test: Option<(f64, Option<Result<String, String>>, f64, String)>,
     /// which brains are usable, and what `auto` resolves to (checked at most
     /// every few seconds: the AI page draws often)
     pub ready: std::cell::RefCell<(f64, Vec<bool>, Option<String>)>,
@@ -60,7 +66,7 @@ pub(super) struct Powers {
 
 impl Powers {
     pub fn new(ai: AiConfig) -> Powers {
-        Powers { ai, chat: Default::default(), handle: None, history: Vec::new(), live: String::new(), status: String::new(), confirm: None, confirm_at: 0.0, mood: crate::pfp::Face::Neutral, bursts: Vec::new(), shown: 0, last_reply: String::new(), tokens: (0, 0), started: 0.0, ready: std::cell::RefCell::new((f64::MIN, Vec::new(), None)) }
+        Powers { ai, chat: Default::default(), handle: None, history: Vec::new(), live: String::new(), status: String::new(), confirm: None, confirm_at: 0.0, mood: crate::pfp::Face::Neutral, bursts: Vec::new(), shown: 0, last_reply: String::new(), tokens: (0, 0), usage: agent::usage::Ledger::load(), started: 0.0, testing: false, test: None, ready: std::cell::RefCell::new((f64::MIN, Vec::new(), None)) }
     }
 }
 
@@ -101,6 +107,13 @@ impl Brain {
             self.set_mode(Mode::Sad, 2.0);
             return;
         }
+        let (_, month) = self.usage_keys(now);
+        if self.powers.usage.over_cap(self.powers.ai.monthly_cap, month) {
+            let cap = agent::usage::short(self.powers.ai.monthly_cap);
+            self.chat_push(true, &format!("monthly AI cap reached ({cap} tokens). raise it in settings → AI"), true);
+            self.say(&format!("used up this month's\n{cap} tokens 😿"), 5.0);
+            return;
+        }
         self.chat_push(false, shown.trim(), false);
         let task = Task { prompt: prompt.to_string(), images, history: self.powers.history.clone(), ctx: self.ai_context(now) };
         self.powers.handle = Some(agent::run::spawn(task, self.powers.ai.clone()));
@@ -118,6 +131,34 @@ impl Brain {
         }
         self.nav = None;
         self.set_mode(Mode::Curious, 30.0);
+    }
+
+    /// (local day number, year*12 + month) for the usage ledger.
+    pub(super) fn usage_keys(&self, now: f64) -> (i64, i64) {
+        let (days, m, _, _) = self.local(now);
+        let (y, _, _) = civil(days);
+        (days, y * 12 + m as i64)
+    }
+
+    /// Settings → AI → Test: one tiny request on its own (no chat, no history),
+    /// result shown on the page.
+    pub(super) fn ai_test(&mut self, now: f64) {
+        if self.agent_busy() {
+            self.powers.test = Some((now, Some(Err("she's busy with something, try again in a moment".into())), 0.0, String::new()));
+            return;
+        }
+        self.powers.ai = AiConfig::load_or(&self.powers.ai);
+        if self.powers.ai.resolved().is_none() {
+            self.powers.test = Some((now, Some(Err("nothing connected: pick a brain and paste a key, or install the claude CLI".into())), 0.0, String::new()));
+            return;
+        }
+        let task = Task { prompt: "Say hi in at most 8 words, in your voice, and say which model you are.".into(), images: Vec::new(), history: Vec::new(), ctx: self.ai_context(now) };
+        self.powers.handle = Some(agent::run::spawn(task, self.powers.ai.clone()));
+        self.powers.testing = true;
+        self.powers.started = now;
+        self.powers.live.clear();
+        self.powers.test = Some((now, None, 0.0, String::new()));
+        self.set_mode(Mode::Curious, 10.0);
     }
 
     fn ai_context(&self, now: f64) -> agent::Context {
@@ -146,7 +187,7 @@ impl Brain {
     }
 
     /// Show AI text in her bubble (wrapped to fit).
-    fn agent_say(&mut self, text: &str, secs: f32) {
+    pub(super) fn agent_say(&mut self, text: &str, secs: f32) {
         let (t, _) = persona::bubble(text, BUBBLE_W, BUBBLE_LINES);
         self.bubble = Some((t, self.t + self.secs(secs) as u64));
     }
@@ -174,7 +215,7 @@ impl Brain {
             AgentEv::Text(t) => {
                 self.powers.live.push_str(&t);
                 // (the chat window shows the reply; her bubble only when it's closed)
-                if self.powers.confirm.is_none() && self.bar.is_none() {
+                if self.powers.confirm.is_none() && self.bar.is_none() && !self.powers.testing {
                     // the newest words, as they arrive
                     let clean = persona::clean(&self.powers.live);
                     let tail: String = {
@@ -216,12 +257,21 @@ impl Brain {
                 }
             }
             AgentEv::Pet(p) => self.agent_pet(p, now),
-            AgentEv::Done { text, history, usage } => {
+            AgentEv::Done { text, history, usage, cost, model } => {
                 self.powers.handle = None;
                 self.powers.confirm = None;
-                self.powers.history = history;
                 self.powers.tokens.0 += usage.0;
                 self.powers.tokens.1 += usage.1;
+                let (day, month) = self.usage_keys(now);
+                self.powers.usage.record(day, month, usage.0, usage.1, cost, &model);
+                if std::mem::take(&mut self.powers.testing) {
+                    // the settings page's Test: show the result there, not in the chat
+                    let took = now - self.powers.started;
+                    self.powers.test = Some((self.powers.started, Some(Ok(persona::clean(&text))), took, model));
+                    self.set_mode(Mode::Happy, 1.5);
+                    return;
+                }
+                self.powers.history = history;
                 let clean = persona::clean(&text);
                 let clean = if clean.is_empty() { "done ✨".to_string() } else { clean };
                 self.powers.last_reply = clean.clone();
@@ -244,6 +294,12 @@ impl Brain {
                 self.powers.confirm = None;
                 self.bubble_act = None;
                 self.powers.live.clear();
+                if std::mem::take(&mut self.powers.testing) {
+                    let took = now - self.powers.started;
+                    self.powers.test = Some((self.powers.started, Some(Err(e)), took, self.brain_label()));
+                    self.set_mode(Mode::Sad, 1.5);
+                    return;
+                }
                 if e == "stopped" {
                     self.chat_push(true, "stopped", true);
                     self.say("ok, stopped 🐾", 2.5);
@@ -359,6 +415,7 @@ impl Brain {
     pub(super) fn agent_reset(&mut self) {
         self.powers.history.clear();
         self.powers.chat.clear();
+        agent::cli::forget_session();
         self.say("fresh start ✨\n(i forgot our chat)", 2.5);
     }
 
@@ -397,6 +454,10 @@ impl Brain {
                 };
                 self.set_mode(m, 3.0);
             }
+            PetAct::Watch(v) => self.watch_add(v, now),
+            PetAct::Unwatch(l) => {
+                self.watch_remove(&l, now);
+            }
         }
     }
 
@@ -433,7 +494,8 @@ impl Brain {
         }
         let cli = [Kind::Claude.installed(), Kind::Codex.installed(), Kind::Gemini.installed()];
         let has = |p: &str| key(p).is_some();
-        let bedrock = has("bedrock") || crate::agent::sigv4::find_creds_ex(None, false).is_some();
+        let prof = (!self.powers.ai.aws_profile.is_empty()).then_some(self.powers.ai.aws_profile.as_str());
+        let bedrock = has("bedrock") || crate::agent::sigv4::find_creds_ex(prof, false).is_some() || crate::agent::sigv4::profile_signs_in(prof);
         let v: Vec<bool> = PROVIDERS
             .iter()
             .map(|(_, p)| match *p {

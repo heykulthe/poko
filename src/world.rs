@@ -61,9 +61,10 @@ pub(super) enum Toy {
     Outfit,
     Talk,
     Settings,
+    Close,
 }
 
-pub(super) const BELT: [(Toy, &str); 7] = [
+pub(super) const BELT: [(Toy, &str); 8] = [
     (Toy::Laser, "Laser"),
     (Toy::Ball, "Ball"),
     (Toy::Treat, "Treat"),
@@ -71,6 +72,7 @@ pub(super) const BELT: [(Toy, &str); 7] = [
     (Toy::Outfit, "Outfit"),
     (Toy::Talk, "Talk"),
     (Toy::Settings, "Settings"),
+    (Toy::Close, "Close"),
 ];
 
 pub(super) struct Belt {
@@ -816,7 +818,9 @@ impl Brain {
             let belt = b.belt.is_some() && ly >= y0 - 16.0 && ly <= y1 + 12.0 && lx >= x0 - 8.0 && lx <= x1 + 8.0;
             cat || belt
         };
-        let p = self.pointer.map(|(px, py)| ((px - self.win.0) as f32 / s as f32, (py - self.win.1) as f32 / s as f32));
+        // (on Wayland the polled pointer freezes once it's over a native window:
+        // trust the leave event over it)
+        let p = self.pointer.filter(|_| !self.pointer_left).map(|(px, py)| ((px - self.win.0) as f32 / s as f32, (py - self.win.1) as f32 / s as f32));
         let blocked = self.drag.is_some() || self.menu_shown || self.air.is_some() || self.bar.is_some() || self.hidden_until > 0.0;
         let over = !blocked && p.map(|(x, y)| inside(self, x, y)).unwrap_or(false);
         if over {
@@ -854,6 +858,8 @@ impl Brain {
             Toy::Outfit => self.act(Act::NextOutfit, now),
             Toy::Talk => self.act(Act::TalkBar, now),
             Toy::Settings => self.act(Act::Panel, now),
+            // stays shut until the pointer leaves her
+            Toy::Close => self.hover_since = Some(f64::INFINITY),
         }
     }
 
@@ -936,6 +942,10 @@ fn draw_toy_icon(cv: &mut Canvas, toy: Toy, x: f32, y: f32, dog: bool, t: u64) {
             }
             art::vcircle(cv, x, y, 2.0, b'q', b'O');
             art::vcircle(cv, x, y, 0.8, b'b', b'O');
+        }
+        Toy::Close => {
+            art::vline(cv, (x - 2.2, y - 2.2), (x + 2.2, y + 2.2), 1.0, b'O');
+            art::vline(cv, (x - 2.2, y + 2.2), (x + 2.2, y - 2.2), 1.0, b'O');
         }
     }
 }
@@ -1029,6 +1039,51 @@ mod tests {
 mod belt_tests {
     use super::*;
     /// Near a screen edge the toy belt wraps and stays fully on screen.
+    #[test]
+    fn belt_can_always_be_closed() {
+        let mut b = Brain::for_preview();
+        let s = b.scale;
+        let mut now = b.now + 10.0;
+        b.tick(now);
+        // hover over her head: the belt pops open
+        let over = (b.win.0 + CAT_CX * s, b.win.1 + (GROUND - 20) * s);
+        b.pointer = Some(over);
+        for _ in 0..4 {
+            now += 0.1;
+            b.step_belt(now);
+        }
+        assert!(b.belt.is_some(), "opens on hover");
+        // the pointer goes over a native Wayland window: the polled position
+        // freezes on her, but the leave event closes the belt after the grace
+        b.on_pointer_left(true);
+        now += 1.3;
+        b.step_belt(now);
+        assert!(b.belt.is_none(), "closes after the pointer left, even with a stale position");
+        // the × button closes it and it stays shut while you're still on her
+        b.on_pointer_left(false);
+        for _ in 0..4 {
+            now += 0.1;
+            b.step_belt(now);
+        }
+        assert!(b.belt.is_some());
+        let close = BELT.iter().position(|t| matches!(t.0, Toy::Close)).unwrap();
+        b.belt_click(close, now);
+        for _ in 0..30 {
+            now += 0.1;
+            b.step_belt(now);
+        }
+        assert!(b.belt.is_none(), "× keeps it closed while hovering");
+        b.pointer = Some((over.0 + 2000, over.1));
+        now += 0.1;
+        b.step_belt(now);
+        b.pointer = Some(over);
+        for _ in 0..4 {
+            now += 0.1;
+            b.step_belt(now);
+        }
+        assert!(b.belt.is_some(), "after leaving and coming back it opens again");
+    }
+
     #[test]
     fn belt_stays_on_screen() {
         let mut b = Brain::for_preview();

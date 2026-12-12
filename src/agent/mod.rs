@@ -9,6 +9,7 @@ pub mod anthropic;
 pub mod cli;
 pub mod config;
 pub mod gemini;
+pub mod hands;
 pub mod llm;
 pub mod openai;
 pub mod persona;
@@ -16,6 +17,7 @@ pub mod run;
 pub mod sigv4;
 pub mod sse;
 pub mod tools;
+pub mod usage;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
@@ -35,7 +37,8 @@ pub enum AgentEv {
     /// something only the pet can do (reminders, memory, moods)
     Pet(PetAct),
     /// finished: the final reply and the updated conversation
-    Done { text: String, history: Vec<serde_json::Value>, usage: (u64, u64) },
+    /// `cost`: what the provider reported (the Claude CLI does), `model`: for pricing
+    Done { text: String, history: Vec<serde_json::Value>, usage: (u64, u64), cost: Option<f64>, model: String },
     Error(String),
 }
 
@@ -47,6 +50,10 @@ pub enum PetAct {
     Forget(String),
     Notify(String),
     Animate(String),
+    /// a watcher or schedule to keep (JSON: kind check|daily, …; see hands.rs)
+    Watch(serde_json::Value),
+    /// stop watchers whose label contains this ("all" = every one)
+    Unwatch(String),
 }
 
 /// Pet -> agent thread.

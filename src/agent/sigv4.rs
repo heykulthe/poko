@@ -132,13 +132,60 @@ pub fn find_creds_ex(profile: Option<&str>, allow_cli: bool) -> Option<Creds> {
     if !allow_cli {
         return None;
     }
+    // `aws login` / SSO / roles: ask the CLI (≈0.4 s), then reuse for a while
+    static CACHE: std::sync::Mutex<Option<(std::time::Instant, String, Creds)>> = std::sync::Mutex::new(None);
+    if let Some((at, p, c)) = CACHE.lock().unwrap().as_ref() {
+        if *p == prof && at.elapsed().as_secs() < 10 * 60 {
+            return Some(c.clone());
+        }
+    }
     let out = std::process::Command::new("aws").args(["configure", "export-credentials", "--profile", &prof, "--format", "process"]).output().ok()?;
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-    Some(Creds {
+    let c = Creds {
         key_id: v["AccessKeyId"].as_str()?.into(),
         secret: v["SecretAccessKey"].as_str()?.into(),
         token: v["SessionToken"].as_str().map(String::from),
-    })
+    };
+    *CACHE.lock().unwrap() = Some((std::time::Instant::now(), prof, c.clone()));
+    Some(c)
+}
+
+/// The `~/.aws/config` section for a profile, as key/value pairs.
+fn profile_section(profile: Option<&str>) -> Vec<(String, String)> {
+    let prof = profile.map(String::from).or_else(|| std::env::var("AWS_PROFILE").ok()).unwrap_or_else(|| "default".into());
+    let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) else { return Vec::new() };
+    let path = std::env::var_os("AWS_CONFIG_FILE").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::Path::new(&home).join(".aws/config"));
+    let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
+    let want = if prof == "default" { "default".to_string() } else { format!("profile {prof}") };
+    let (mut cur, mut out) = (String::new(), Vec::new());
+    for line in text.lines() {
+        let l = line.trim();
+        if l.starts_with('[') {
+            cur = l.trim_matches(['[', ']']).trim().to_string();
+        } else if cur == want {
+            if let Some((k, v)) = l.split_once('=') {
+                out.push((k.trim().to_string(), v.trim().to_string()));
+            }
+        }
+    }
+    out
+}
+
+/// The profile gets credentials through the AWS CLI (`aws login`, SSO, a role,
+/// a credential process): no file to read, but they'll be there when asked.
+pub fn profile_signs_in(profile: Option<&str>) -> bool {
+    profile_section(profile)
+        .iter()
+        .any(|(k, _)| matches!(k.as_str(), "login_session" | "sso_session" | "sso_start_url" | "credential_process" | "role_arn" | "web_identity_token_file"))
+}
+
+/// The profile's default region, if set.
+pub fn profile_region(profile: Option<&str>) -> Option<String> {
+    std::env::var("AWS_REGION")
+        .ok()
+        .or_else(|| std::env::var("AWS_DEFAULT_REGION").ok())
+        .filter(|r| !r.is_empty())
+        .or_else(|| profile_section(profile).into_iter().find(|(k, _)| k == "region").map(|(_, v)| v))
 }
 
 #[cfg(test)]
@@ -164,5 +211,19 @@ mod tests {
             auth,
             "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/iam/aws4_request, SignedHeaders=content-type;host;x-amz-date, Signature=5d672d79c15b13162d9279b0855cfba6789a8edb4c82c400e06b5924a6f2b5d7"
         );
+    }
+}
+
+#[cfg(test)]
+mod probe {
+    /// `cargo test --release creds_probe -- --ignored --nocapture`: does Poko find AWS creds here?
+    #[test]
+    #[ignore]
+    fn creds_probe() {
+        let t = std::time::Instant::now();
+        match super::find_creds(None) {
+            Some(c) => println!("found {}… session={} in {:?}", &c.key_id[..4.min(c.key_id.len())], c.token.is_some(), t.elapsed()),
+            None => println!("no creds ({:?})", t.elapsed()),
+        }
     }
 }

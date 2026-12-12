@@ -35,9 +35,15 @@ pub fn system_prompt(style: Style, ctx: &Context, own_tools: bool) -> String {
         s += "\nYour powers on this computer are the `poko` MCP tools (mcp__poko__*): look_at_screen to see the screen \
               (do this whenever the user mentions their screen, an error or \"this\"), list_folder / find_files / move / trash / \
               write_file for files, run_command for anything else, system_check and recent_errors for health, clipboard_read / \
-              clipboard_write, save_note, remind, remember, notify, open, pet_action. Use them instead of telling the user \
-              what to do. Risky steps ask the user for you, so just call them. Never say you can't see the screen: look.\n";
+              clipboard_write, save_note, remind, remember, notify, open, pet_action, media (music + volume), \
+              system_setting (wifi, bluetooth, dark mode, do not disturb, brightness), windows (list/focus/minimize), download, \
+              rename_many. Use them instead of telling the user what to do. Risky steps ask the user for you, so just call them. \
+              Never say you can't see the screen: look.\n";
     }
+    s += "\nYou can keep working after the chat ends: `watch` checks something every few minutes and tells the user when it \
+          happens (\"tell me when the build finishes / the site is down / the price drops / a file lands\"); `schedule` runs a \
+          prompt at a time on chosen days (\"every weekday at 9 brief me\"). When the user asks for anything like that, set it \
+          up with those tools (write a solid shell check yourself) and confirm in a few words.\n";
     if !own_tools {
         s += "\nHow you work:\n\
               - Act, don't ask permission in words: risky tools automatically ask the user with a ✔/✖ button, so just call them.\n\

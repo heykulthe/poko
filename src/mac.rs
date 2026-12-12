@@ -439,6 +439,7 @@ fn mac_keys(ev: &NSEvent) -> Vec<crate::brain::Key> {
     let chars = ev.characters().map(|c| c.to_string()).unwrap_or_default();
     match code {
         36 | 76 => vec![Key::Enter],
+        48 => vec![Key::Tab],
         53 => vec![Key::Esc],
         51 => vec![if cmd { Key::ClearLine } else { Key::Back }],
         126 => vec![Key::Up],
@@ -469,6 +470,22 @@ fn primary_height(mtm: MainThreadMarker) -> f64 {
         c.set((h, Some(Instant::now())));
         h
     })
+}
+
+impl Window {
+    /// Her face as the app's icon (Dock while Settings is open, notifications, ⌘-Tab).
+    pub fn set_app_icon(&mut self, icons: &[crate::pfp::Pfp]) {
+        let Some(big) = icons.iter().max_by_key(|p| p.size) else { return };
+        let f = crate::store::cache_dir().join("app-icon.png");
+        let _ = std::fs::create_dir_all(crate::store::cache_dir());
+        if std::fs::write(&f, crate::pfp::png(big)).is_err() {
+            return;
+        }
+        let path = NSString::from_str(&f.to_string_lossy());
+        if let Some(img) = NSImage::initWithContentsOfFile(NSImage::alloc(), &path) {
+            unsafe { self.app.setApplicationIconImage(Some(&img)) };
+        }
+    }
 }
 
 impl Window {

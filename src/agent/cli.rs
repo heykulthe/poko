@@ -49,6 +49,10 @@ pub struct Outcome {
     pub text: String,
     pub session: Option<String>,
     pub ok: bool,
+    /// (input incl. cache, output) tokens, $ cost and model, when the CLI reports them
+    pub usage: (u64, u64),
+    pub cost: Option<f64>,
+    pub model: String,
 }
 
 /// How much a run may do on its own.
@@ -109,6 +113,7 @@ pub fn run(kind: Kind, prompt: &str, system: &str, dir: Option<&std::path::Path>
     let mut text = String::new();
     let mut session = None;
     let mut ok = true;
+    let (mut usage, mut cost, mut model) = ((0u64, 0u64), None, String::new());
     for line in BufReader::new(out).lines() {
         if cancel.load(Ordering::Relaxed) {
             let _ = child.kill();
@@ -128,6 +133,9 @@ pub fn run(kind: Kind, prompt: &str, system: &str, dir: Option<&std::path::Path>
                 if let Some(s) = v["session_id"].as_str() {
                     session = Some(s.to_string());
                 }
+                if let Some(m) = v["model"].as_str() {
+                    model = m.to_string();
+                }
             }
             "assistant" => {
                 for b in v["message"]["content"].as_array().cloned().unwrap_or_default() {
@@ -144,6 +152,8 @@ pub fn run(kind: Kind, prompt: &str, system: &str, dir: Option<&std::path::Path>
                 if let Some(s) = v["session_id"].as_str() {
                     session = Some(s.to_string());
                 }
+                usage = result_usage(&v);
+                cost = v["total_cost_usd"].as_f64();
             }
             _ => {}
         }
@@ -157,7 +167,14 @@ pub fn run(kind: Kind, prompt: &str, system: &str, dir: Option<&std::path::Path>
         }
         return Err(format!("{} failed: {}", kind.name(), err.lines().last().unwrap_or("unknown error")));
     }
-    Ok(Outcome { text: text.trim().to_string(), session, ok: ok && status.success() })
+    Ok(Outcome { text: text.trim().to_string(), session, ok: ok && status.success(), usage, cost, model })
+}
+
+/// Tokens from a Claude Code `result` event (cache reads/writes count as input).
+fn result_usage(v: &Value) -> (u64, u64) {
+    let u = &v["usage"];
+    let n = |k: &str| u[k].as_u64().unwrap_or(0);
+    (n("input_tokens") + n("cache_read_input_tokens") + n("cache_creation_input_tokens"), n("output_tokens"))
 }
 
 fn describe_tool(b: &Value) -> String {
@@ -190,9 +207,19 @@ pub struct CliProvider {
     session: Mutex<Option<String>>,
 }
 
+/// The chat's CLI session, kept across turns (each turn is a new process
+/// that `--resume`s it, so she remembers the conversation).
+static CHAT_SESSION: Mutex<Option<(Kind, String)>> = Mutex::new(None);
+
+/// Start the next chat turn in a fresh session ("new chat").
+pub fn forget_session() {
+    *CHAT_SESSION.lock().unwrap() = None;
+}
+
 impl CliProvider {
     pub fn new(kind: Kind) -> CliProvider {
-        CliProvider { kind, session: Mutex::new(None) }
+        let s = CHAT_SESSION.lock().unwrap().as_ref().filter(|(k, _)| *k == kind).map(|(_, s)| s.clone());
+        CliProvider { kind, session: Mutex::new(s) }
     }
 }
 
@@ -229,10 +256,11 @@ impl Provider for CliProvider {
             },
             cancel,
         )?;
-        if out.session.is_some() {
-            *self.session.lock().unwrap() = out.session;
+        if let Some(sid) = out.session.clone() {
+            *self.session.lock().unwrap() = Some(sid.clone());
+            *CHAT_SESSION.lock().unwrap() = Some((self.kind, sid));
         }
         let text = if out.text.is_empty() { streamed } else { out.text };
-        Ok(Reply { content: vec![json!({ "type": "text", "text": text })], stop: "end_turn".into(), usage: (0, 0) })
+        Ok(Reply { content: vec![json!({ "type": "text", "text": text })], stop: "end_turn".into(), usage: out.usage, cost: out.cost, model: out.model })
     }
 }

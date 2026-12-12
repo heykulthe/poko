@@ -71,6 +71,8 @@ fn call(name: &str, args: &Value) -> Value {
                 PetAct::Forget(f) => format!("petact forget {f}"),
                 PetAct::Notify(m) => format!("petact notify {m}"),
                 PetAct::Animate(a) => format!("petact animate {a}"),
+                PetAct::Watch(w) => format!("petact watch {w}"),
+                PetAct::Unwatch(l) => format!("petact unwatch {l}"),
             };
             send(&line.replace('\n', " "));
         }

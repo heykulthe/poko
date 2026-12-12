@@ -266,3 +266,28 @@ mod tests {
         assert_eq!(bed.base, "https://bedrock-mantle.us-east-1.api.aws/anthropic");
     }
 }
+
+#[cfg(test)]
+mod live {
+    use super::*;
+    /// `POKO_LIVE=1 cargo test --release bedrock_live -- --ignored --nocapture`
+    /// One tiny real request to Bedrock with your AWS login (costs a fraction of a cent).
+    #[test]
+    #[ignore]
+    fn bedrock_live() {
+        if std::env::var("POKO_LIVE").is_err() {
+            return;
+        }
+        let cfg = crate::agent::config::AiConfig::load();
+        let creds = sigv4::find_creds(None).expect("aws creds");
+        let model = std::env::var("POKO_MODEL").unwrap_or_else(|_| "anthropic.claude-opus-5-5".into());
+        let c = Claude::bedrock(Auth::Aws(creds), cfg.region.clone(), model.clone());
+        let msgs = vec![serde_json::json!({"role": "user", "content": "Reply with exactly: meow ok"})];
+        let t = std::time::Instant::now();
+        let r = c.send(&Request { system: "", messages: &msgs, tools: &[], effort: llm::Effort::Low, max_tokens: 64, web_search: false }, &mut |_| {}, &std::sync::atomic::AtomicBool::new(false));
+        match r {
+            Ok(r) => println!("OK {model} region={} {:?} usage={:?} stop={} text={:?}", cfg.region, t.elapsed(), r.usage, r.stop, r.content.iter().filter_map(|b| b["text"].as_str()).collect::<String>()),
+            Err(e) => println!("ERR {model} region={} {e}", cfg.region),
+        }
+    }
+}

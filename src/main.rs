@@ -51,6 +51,10 @@ pub enum Ev {
     ToyUp,
     /// typing in the chat window
     BarKey(brain::Key),
+    /// the chat lost keyboard focus (you clicked into another app)
+    BarBlur,
+    /// the pointer left (true) / entered (false) her window
+    PointerLeft(bool),
     /// a click in the chat window (window pixels)
     BarDown { x: i32, y: i32 },
     /// you copied some text
@@ -256,6 +260,20 @@ fn cli(args: &[String]) -> Option<i32> {
             }
             Some(0)
         }
+        Some("icon") => {
+            // `poko icon out.png [size]`: her face as an app icon, in her current look
+            let Some(out) = args.get(1) else {
+                eprintln!("usage: poko icon <out.png> [size]");
+                return Some(1);
+            };
+            let size = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(256);
+            let (cfg, st) = (store::Config::load(), store::State::load());
+            art::set_coat(if st.coat.is_empty() { &cfg.coat } else { &st.coat });
+            art::set_dog(st.species == "dog");
+            art::set_style(if st.style.is_empty() { &cfg.style } else { &st.style });
+            let icon = pfp::app_icon(size, cat::Wear::None, 0);
+            Some(if std::fs::write(out, pfp::png(&icon)).is_ok() { 0 } else { 1 })
+        }
         Some("mcp") => {
             // Poko's tools for Claude Code / Claude Desktop / Cursor (stdio MCP)
             if args.get(1).map(|a| a == "install").unwrap_or(false) {
@@ -432,6 +450,8 @@ fn main() {
     let mut sounds = sound::Sounds::new(store::cache_dir(), cfg.volume);
     let telemetry_on = cfg.telemetry;
     let mut brain = Brain::new(cfg, st, scale, win.work_area(), now);
+    // her face (current coat) as the app icon of her windows
+    win.set_app_icon(&[16, 32, 48, 64, 128].map(|n| pfp::app_icon(n, cat::Wear::None, 0)));
     brain.tz_offset = tz_offset();
     let tz = brain.tz_offset;
     let (tx, rx) = std::sync::mpsc::channel::<utils::JobResult>();
@@ -551,6 +571,11 @@ fn main() {
                 Ev::ToyUp => brain.toy_up(now),
                 Ev::BarKey(k) => {
                     brain.bar_key(k, now);
+                    bar_dirty = true;
+                }
+                Ev::PointerLeft(l) => brain.on_pointer_left(l),
+                Ev::BarBlur => {
+                    brain.bar_blur(now);
                     bar_dirty = true;
                 }
                 Ev::BarDown { x, y } => {
@@ -738,7 +763,8 @@ fn main() {
                             }
                         }
                         None => {
-                            let p = menu::Popup::new(items, (x, y), win.work_area(), win.menu_scale(), now);
+                            let mut p = menu::Popup::new(items, (x, y), win.work_area(), win.menu_scale(), now);
+                            p.set_header(brain.menu_header(win.menu_scale()));
                             popup = Some(p);
                             popup_dirty = true;
                             brain.set_menu_shown(true);

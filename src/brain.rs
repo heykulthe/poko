@@ -29,6 +29,10 @@ pub(crate) mod powers;
 mod plan;
 #[path = "wardrobe.rs"]
 mod wardrobe;
+#[path = "slash.rs"]
+mod slash;
+#[path = "watch.rs"]
+mod watch;
 pub use talk::{Key, BAR_H};
 use talk::{Bar, BubbleAct};
 
@@ -530,12 +534,16 @@ pub struct Brain {
     pub ball: Option<world::Ball>,
     belt: Option<Belt>,
     hover_since: Option<f64>,
+    /// the pointer left her window (its polled position may be stale)
+    pointer_left: bool,
     toy_trail: VecDeque<(f64, i32, i32)>,
     drag_trail: VecDeque<(f64, i32, i32)>,
     last_catch: u64,
     next_pounce: u64,
     // talking, clipboard, memory
     bar: Option<Bar>,
+    /// her watchers and schedules
+    watcher: watch::Watcher,
     cmd_hist: Vec<String>,
     bubble_act: Option<(BubbleAct, u64)>,
     bubble_rect: Cell<(i32, i32, i32, i32)>,
@@ -675,11 +683,13 @@ impl Brain {
             ball: None,
             belt: None,
             hover_since: None,
+            pointer_left: false,
             toy_trail: VecDeque::new(),
             drag_trail: VecDeque::new(),
             last_catch: 0,
             next_pounce: 0,
             bar: None,
+            watcher: Default::default(),
             cmd_hist: Vec::new(),
             bubble_act: None,
             bubble_rect: Cell::new((0, 0, 0, 0)),
@@ -1312,6 +1322,8 @@ THANK YOU ♥".into(), 3.0));
             s.weight = (s.weight - 0.0002).max(0.0);
         }
 
+        self.step_watches(now);
+
         if self.hidden_until > 0.0 {
             if now >= self.hidden_until {
                 self.hidden_until = 0.0;
@@ -1450,7 +1462,7 @@ THANK YOU ♥".into(), 3.0));
             self.sound(Snd::Hiss);
             return;
         }
-        if now >= self.next_zoomies {
+        if now >= self.next_zoomies && now >= self.stay_until {
             self.next_zoomies = now + self.rng.range(100.0, 140.0) as f64 * 60.0;
             self.say("!!!", 1.0);
             self.fun = Fun::Zoomies { until: now + 5.0, dir: -1 };
@@ -1770,7 +1782,7 @@ THANK YOU ♥".into(), 3.0));
         let choices: &[(f32, u8)] = &[
             (roam_w, 38),                               // explore the screen
             (if free { 1.5 * act } else { 0.0 }, 40),   // trot along this surface
-            (1.2 * act * energy_ok, 39),                // plays ball by herself
+            (if free { 1.2 * act * energy_ok } else { 0.0 }, 39), // plays ball by herself (runs off: not while told to stay)
             (0.6 * act * energy_ok, 41),                // pounces on a speck / bug
             (3.0, 0),                                  // groom
             (if sleepy { 3.0 } else { 1.2 }, 1),       // yawn
@@ -1789,7 +1801,7 @@ THANK YOU ♥".into(), 3.0));
             (0.5 * act, 14),                           // butterfly
             (0.4, 15),                                 // knock cup
             (0.25, 16),                                // gift
-            (if night { 1.0 } else { 0.2 * act * act * energy_ok }, 17), // zoomies
+            (if !free { 0.0 } else if night { 1.0 } else { 0.2 * act * act * energy_ok }, 17), // zoomies
             (1.2, 18),                                 // thought
             (0.5, 19),                                 // fact
             (0.4, 20),                                 // joke
@@ -2794,6 +2806,8 @@ THANK YOU ♥".into(), 3.0));
                     "forget" => Some(crate::agent::PetAct::Forget(rest.to_string())),
                     "notify" => Some(crate::agent::PetAct::Notify(rest.to_string())),
                     "animate" => Some(crate::agent::PetAct::Animate(rest.to_string())),
+                    "watch" => serde_json::from_str(rest).ok().map(crate::agent::PetAct::Watch),
+                    "unwatch" => Some(crate::agent::PetAct::Unwatch(rest.to_string())),
                     _ => None,
                 };
                 if let Some(a) = act {
@@ -3108,8 +3122,16 @@ THANK YOU ♥".into(), 3.0));
         self.set_mode(Mode::Purr, 2.0);
     }
 
+    /// The pointer went out of (or came back into) her window.
+    pub fn on_pointer_left(&mut self, left: bool) {
+        self.pointer_left = left;
+        let now = self.now;
+        self.step_belt(now);
+    }
+
     pub fn on_motion(&mut self, lx: i32, ly: i32, rx: i32, ry: i32, on_cat: bool) {
         self.pointer = Some((rx, ry));
+        self.pointer_left = false;
         self.motion(lx, ly, rx, ry, on_cat);
         // hover feedback straight from the event, not on the next tick
         let now = self.now;
@@ -3533,6 +3555,33 @@ THANK YOU ♥".into(), 3.0));
         v
     }
 
+    /// The right-click menu's header: her face, name and mood.
+    pub fn menu_header(&self, s: f32) -> crate::menu::Header {
+        use crate::pfp::Face;
+        let face = match self.mode {
+            Mode::Sleep | Mode::Doze => Face::Sleepy,
+            Mode::Purr | Mode::SlowBlink | Mode::Knead => Face::Love,
+            Mode::Sad | Mode::Grumpy => Face::Sad,
+            _ if self.st.joy > 70.0 => Face::Happy,
+            _ => Face::Neutral,
+        };
+        let pose = self.pose();
+        let pfp = crate::pfp::poko(face, (36.0 * s) as usize, pose.wear, pose.pack);
+        let feel = if matches!(self.mode, Mode::Sleep | Mode::Doze) {
+            "napping"
+        } else if self.st.hunger < 30.0 {
+            "a bit hungry"
+        } else if self.st.energy < 30.0 {
+            "sleepy"
+        } else if self.st.joy > 70.0 {
+            "happy"
+        } else {
+            "okay"
+        };
+        let sub = format!("{feel} · {}", self.status_short(self.now).to_lowercase());
+        crate::menu::Header { face: pfp.px, size: pfp.size, title: "Poko".into(), sub }
+    }
+
     /// The platform menu reports which leaf was picked.
     pub fn menu_pick(&mut self, id: usize, now: f64) {
         self.menu_shown = false;
@@ -3614,7 +3663,7 @@ THANK YOU ♥".into(), 3.0));
             Act::AiStyle(i) => self.ai_style(i),
             Act::AiEffort(i) => self.ai_effort(i),
             Act::AiScreenOk => self.ai_screen_ok(),
-            Act::AiTest => self.ask_shown("(test)", "Say hi in at most 8 words, in your voice, and tell me which model you are.", Vec::new(), now),
+            Act::AiTest => self.ai_test(now),
             Act::AiOpenFile => self.ai_open_file(),
             Act::StopGame => self.stop_games(now),
             Act::ChaseCursor => {

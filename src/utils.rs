@@ -60,6 +60,34 @@ pub fn clipboard_get() -> Option<String> {
     clipboard_get_type(None)
 }
 
+/// The clipboard as plain text, or None when it holds something else (an
+/// image, files): never hands back binary data as "text".
+pub fn clipboard_text() -> Option<String> {
+    let t = if cfg!(target_os = "macos") {
+        run_out("pbpaste", &[])
+    } else if wayland() && which("wl-paste").is_some() {
+        let types = run_out("wl-paste", &["--list-types"]).unwrap_or_default();
+        let want = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "STRING", "TEXT"];
+        let m = want.iter().find(|w| types.lines().any(|l| l.trim() == **w))?;
+        run_out("wl-paste", &["--no-newline", "--type", m])
+    } else if which("xclip").is_some() {
+        run_out("xclip", &["-o", "-selection", "clipboard", "-t", "UTF8_STRING"])
+    } else {
+        clipboard_get_type(None)
+    }?;
+    looks_like_text(&t).then_some(t)
+}
+
+/// Not binary: no NULs, few replacement/control characters.
+pub fn looks_like_text(t: &str) -> bool {
+    if t.contains('\0') {
+        return false;
+    }
+    let n = t.chars().count().max(1);
+    let bad = t.chars().filter(|&c| c == '\u{fffd}' || (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))).count();
+    bad * 50 < n
+}
+
 pub fn clipboard_set(text: &str) -> bool {
     let (cmd, args): (&str, Vec<&str>) = if cfg!(target_os = "macos") {
         ("pbcopy", vec![])
@@ -350,6 +378,17 @@ pub fn set_dnd(on: bool) -> bool {
             .unwrap_or(false);
     }
     false
+}
+
+/// Is the desktop in dark mode right now? (KDE colour scheme / GNOME setting)
+pub fn dark_mode_on() -> bool {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default();
+    if let Ok(t) = std::fs::read_to_string(home.join(".config/kdeglobals")) {
+        if let Some(l) = t.lines().find(|l| l.starts_with("ColorScheme=")) {
+            return l.to_lowercase().contains("dark");
+        }
+    }
+    run_out("gsettings", &["get", "org.gnome.desktop.interface", "color-scheme"]).map(|s| s.contains("dark")).unwrap_or(false)
 }
 
 pub fn kill(pid: u32, force: bool) -> bool {

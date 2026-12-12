@@ -76,6 +76,8 @@ pub fn run(task: Task, cfg: &AiConfig, ev: &Sender<AgentEv>, cmds: &Receiver<Age
     let _ = ev.send(AgentEv::Anim("think"));
     let _ = ev.send(AgentEv::Status("💭 thinking…".into()));
     let mut usage = (0u64, 0u64);
+    let mut cost: Option<f64> = None;
+    let mut model = String::new();
     let mut answer = String::new();
     let mut confirm_id = 0u64;
     for _step in 0..MAX_STEPS {
@@ -100,6 +102,10 @@ pub fn run(task: Task, cfg: &AiConfig, ev: &Sender<AgentEv>, cmds: &Receiver<Age
         .map_err(|e| if e == "stopped" { e } else { format!("{label}: {e}") })?;
         usage.0 += reply.usage.0;
         usage.1 += reply.usage.1;
+        if let Some(c) = reply.cost {
+            *cost.get_or_insert(0.0) += c;
+        }
+        model = if reply.model.is_empty() { label.clone() } else { reply.model.clone() };
         let text = reply.text();
         if !text.trim().is_empty() {
             answer = text;
@@ -158,7 +164,7 @@ pub fn run(task: Task, cfg: &AiConfig, ev: &Sender<AgentEv>, cmds: &Receiver<Age
             _ => break,
         }
     }
-    let _ = ev.send(AgentEv::Done { text: answer, history: compact(msgs), usage });
+    let _ = ev.send(AgentEv::Done { text: answer, history: compact(msgs), usage, cost, model });
     Ok(())
 }
 
@@ -257,12 +263,13 @@ mod tests {
             ],
             stop: "tool_use".into(),
             usage: (1, 1),
+            ..Default::default()
         }
     }
 
     #[test]
     fn risky_steps_ask_first_and_results_come_back_together() {
-        let done = Reply { content: vec![json!({"type":"text","text":"done ✨"})], stop: "end_turn".into(), usage: (1, 1) };
+        let done = Reply { content: vec![json!({"type":"text","text":"done ✨"})], stop: "end_turn".into(), usage: (1, 1), ..Default::default() };
         let (events, msgs) = drive(vec![tool_reply(), done], false);
         assert!(events.iter().any(|e| matches!(e, AgentEv::Confirm { what, .. } if what.starts_with("move"))));
         assert!(!events.iter().any(|e| matches!(e, AgentEv::Confirm { what, .. } if what.contains("look for"))), "tier 0 needs no OK");

@@ -58,6 +58,10 @@ pub struct Reply {
     pub stop: String,
     /// (input, output) tokens
     pub usage: (u64, u64),
+    /// $ the provider says this turn cost (CLI backends report it)
+    pub cost: Option<f64>,
+    /// the model that answered, when the provider says
+    pub model: String,
 }
 
 impl Reply {

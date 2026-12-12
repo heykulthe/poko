@@ -18,6 +18,7 @@ if [[ "${1:-}" == "--uninstall" ]]; then
     rm -f "$PLIST"
   else
     rm -f "$DESKTOP" "$HOME/.local/share/applications/poko.desktop"
+    rm -f "$HOME"/.local/share/icons/hicolor/*/apps/poko.png
   fi
   rm -f "$BIN"
   echo "Poko has gone to live on a farm upstate. (config kept; rm -rf it if you like)"
@@ -56,13 +57,21 @@ PL
   echo "==> Poko will start when you log in (LaunchAgent), and is starting now"
 else
   mkdir -p "$(dirname "$DESKTOP")" "$HOME/.local/share/applications"
+  # her face as the app icon (in her current coat)
+  ICONS="$HOME/.local/share/icons/hicolor"
+  for n in 32 48 64 128 256 512; do
+    mkdir -p "$ICONS/${n}x${n}/apps"
+    "$BIN" icon "$ICONS/${n}x${n}/apps/poko.png" "$n" || true
+  done
+  command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -q -t "$ICONS" 2>/dev/null || true
   cat > "$DESKTOP" <<DE
 [Desktop Entry]
 Type=Application
 Name=Poko
 Comment=A little desktop pet that makes you take breaks
 Exec=$BIN
-Icon=face-smile
+Icon=poko
+StartupWMClass=Poko
 Terminal=false
 Categories=Utility;
 X-GNOME-Autostart-enabled=true
@@ -75,7 +84,8 @@ Type=Application
 Name=Poko
 Comment=Your desktop pet's control panel
 Exec=$BIN panel
-Icon=face-smile
+Icon=poko
+StartupWMClass=Poko
 Terminal=false
 Categories=Utility;
 DE

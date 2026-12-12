@@ -49,6 +49,7 @@ pub fn specs(client_web_search: bool) -> Vec<ToolSpec> {
         s("delegate_coding", "Hand a coding task to a coding agent (Claude Code, Codex or Gemini CLI) that works inside a project folder: it can read, edit and test the code there. Use for fixing bugs, failing tests, refactors, new features. Returns its summary and the changed files.", obj(json!({ "task": {"type": "string"}, "folder": {"type": "string"}, "agent": {"type": "string", "description": "claude | codex | gemini (default: whichever is installed)"} }), &["task", "folder"]), 1),
         s("kill_process", "Stop a running process by PID.", obj(json!({ "pid": {"type": "integer"} }), &["pid"]), 1),
     ];
+    v.extend(super::hands::specs());
     if client_web_search {
         v.push(s("web_search", "Search the web. Returns titles, links and snippets; then web_fetch the best ones.", obj(json!({ "query": {"type": "string"} }), &["query"]), 0));
     }
@@ -87,7 +88,7 @@ pub fn expand(p: &str) -> PathBuf {
     }
 }
 
-fn short_path(p: &Path) -> String {
+pub(super) fn short_path(p: &Path) -> String {
     let h = home();
     match p.strip_prefix(&h) {
         Ok(r) => format!("~/{}", r.display()),
@@ -120,7 +121,7 @@ pub fn describe(name: &str, i: &Value) -> String {
         "read_file" => format!("read {}", p("path")),
         "find_files" => format!("look for “{}”", s(i, "query")),
         "web_fetch" => format!("read {}", s(i, "url")),
-        other => other.replace('_', " "),
+        other => super::hands::describe(other, i).unwrap_or_else(|| other.replace('_', " ")),
     }
 }
 
@@ -139,7 +140,7 @@ pub fn status(name: &str, i: &Value) -> (String, &'static str) {
         "move" | "trash" => ("📦 moving things…".into(), "type"),
         "type_text" => ("⌨️ typing…".into(), "type"),
         "delegate_coding" => ("🛠 coding agent on it…".into(), "type"),
-        _ => ("✨ working…".into(), "think"),
+        other => super::hands::status(other).unwrap_or(("✨ working…".into(), "think")),
     }
 }
 
@@ -160,7 +161,7 @@ fn log_action(line: &str) {
     }
 }
 
-fn push_undo(entry: &str) {
+pub(super) fn push_undo(entry: &str) {
     use std::io::Write;
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(data_dir().join("undo.log")) {
         let _ = writeln!(f, "{entry}");
@@ -168,11 +169,26 @@ fn push_undo(entry: &str) {
 }
 
 /// Undo the most recent file move/write. Returns what was undone.
+/// Tests that touch the undo log take turns (it is one file per process).
+#[cfg(test)]
+pub(crate) static UNDO_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub fn undo_last() -> Result<String, String> {
     let path = data_dir().join("undo.log");
     let text = std::fs::read_to_string(&path).map_err(|_| "nothing to undo".to_string())?;
     let mut lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     let last = lines.pop().ok_or("nothing to undo")?;
+    if let Some(n) = last.strip_prefix("group\t").and_then(|n| n.trim().parse::<usize>().ok()) {
+        // a batch (bulk rename): undo its moves together
+        let _ = std::fs::write(&path, lines.iter().map(|l| format!("{l}\n")).collect::<String>());
+        let mut back = 0;
+        for _ in 0..n {
+            if undo_last().is_ok() {
+                back += 1;
+            }
+        }
+        return Ok(format!("put {back} files back"));
+    }
     let f: Vec<&str> = last.split('\t').collect();
     let msg = match f.as_slice() {
         ["move", from, to] => {
@@ -202,11 +218,11 @@ pub struct Ctx<'a> {
     pub cancel: &'a AtomicBool,
 }
 
-fn text(t: impl Into<String>) -> Vec<Value> {
+pub(super) fn text(t: impl Into<String>) -> Vec<Value> {
     vec![json!({ "type": "text", "text": t.into() })]
 }
 
-fn sh(cmd: &str, cwd: Option<&Path>, timeout: Duration, cancel: &AtomicBool) -> Result<(i32, String), String> {
+pub(super) fn sh(cmd: &str, cwd: Option<&Path>, timeout: Duration, cancel: &AtomicBool) -> Result<(i32, String), String> {
     let mut c = if cfg!(windows) {
         let mut c = Command::new("cmd");
         c.args(["/C", cmd]);
@@ -219,7 +235,10 @@ fn sh(cmd: &str, cwd: Option<&Path>, timeout: Duration, cancel: &AtomicBool) -> 
     if let Some(d) = cwd {
         c.current_dir(d);
     }
-    let out_path = std::env::temp_dir().join(format!("poko-cmd-{}-{}.txt", std::process::id(), Instant::now().elapsed().as_nanos()));
+    // unique per call: watchers and the agent can run commands at the same time
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let out_path = std::env::temp_dir().join(format!("poko-cmd-{}-{n}.txt", std::process::id()));
     let f = std::fs::File::create(&out_path).map_err(|e| e.to_string())?;
     let f2 = f.try_clone().map_err(|e| e.to_string())?;
     let mut child = c.stdin(Stdio::null()).stdout(f).stderr(f2).spawn().map_err(|e| e.to_string())?;
@@ -244,7 +263,12 @@ fn sh(cmd: &str, cwd: Option<&Path>, timeout: Duration, cancel: &AtomicBool) -> 
     Ok((code, s))
 }
 
-fn which(c: &str) -> bool {
+/// A shell command with a timeout (for her watchers).
+pub fn sh_pub(cmd: &str, timeout: Duration, cancel: &AtomicBool) -> Result<(i32, String), String> {
+    sh(cmd, None, timeout, cancel)
+}
+
+pub(super) fn which(c: &str) -> bool {
     crate::sound::which(c).is_some()
 }
 
@@ -495,7 +519,7 @@ pub fn run(name: &str, i: &Value, ctx: &Ctx) -> Result<Vec<Value>, String> {
             let diff = sh("git status --short 2>/dev/null | head -n 40", Some(&dir), Duration::from_secs(10), ctx.cancel).map(|r| r.1).unwrap_or_default();
             Ok(text(format!("{} {}:\n{}\n\nchanged files:\n{}", kind.name(), if out.ok { "finished" } else { "stopped with a problem" }, clip(&out.text, 6000), if diff.trim().is_empty() { "(none / not a git repo)" } else { &diff })))
         }
-        other => Err(format!("unknown tool {other}")),
+        other => super::hands::run(other, i, ctx).unwrap_or_else(|| Err(format!("unknown tool {other}"))),
     }
 }
 
@@ -749,6 +773,7 @@ mod tests {
 
     #[test]
     fn file_tools_and_undo() {
+        let _g = UNDO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let d = std::env::temp_dir().join(format!("poko-tools-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();

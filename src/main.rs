@@ -3,6 +3,7 @@
 
 mod agent;
 mod art;
+mod keys;
 mod menu;
 mod brain;
 mod cat;
@@ -43,8 +44,10 @@ pub enum Ev {
     ToyDown { rx: i32, ry: i32 },
     ToyMotion { rx: i32, ry: i32 },
     ToyUp,
-    /// typing in the "Tell Poko…" bar
+    /// typing in the chat window
     BarKey(brain::Key),
+    /// a click in the chat window (window pixels)
+    BarDown { x: i32, y: i32 },
     /// you copied some text
     Clip(String),
     /// the popup menu (screen coordinates) while it is open
@@ -246,6 +249,14 @@ fn cli(args: &[String]) -> Option<i32> {
             }
             Some(0)
         }
+        Some("chat") => {
+            // toggle the chat window (bind this to a key on Wayland desktops)
+            if !ipc_send("chat toggle") {
+                let exe = std::env::current_exe().unwrap_or_else(|_| "poko".into());
+                let _ = std::process::Command::new(exe).arg("--chat").spawn();
+            }
+            Some(0)
+        }
         Some("ask") => {
             let text = args[1..].join(" ");
             if text.trim().is_empty() {
@@ -396,7 +407,8 @@ fn main() {
             std::process::exit(1);
         }
     };
-    win.setup_extras(cfg.hotkeys);
+    let chat_key = keys::Shortcut::parse(&cfg.chat_key).or_else(|| keys::Shortcut::parse("ctrl+alt+space"));
+    win.setup_extras(cfg.hotkeys, chat_key.as_ref());
     let scale = win.scale();
     let mut s_live = scale;
     let now = now_secs();
@@ -451,6 +463,9 @@ fn main() {
     let mut last_plats = Instant::now() - Duration::from_secs(60);
     if args.iter().any(|a| a == "--panel") {
         brain.fx.push(Fx::Panel);
+    }
+    if args.iter().any(|a| a == "--chat") {
+        brain.on_hotkey(' ', now_secs());
     }
 
     loop {
@@ -515,6 +530,11 @@ fn main() {
                 Ev::ToyUp => brain.toy_up(now),
                 Ev::BarKey(k) => {
                     brain.bar_key(k, now);
+                    bar_dirty = true;
+                }
+                Ev::BarDown { x, y } => {
+                    let bs = bar_ui.as_ref().map(|u| u.s).unwrap_or(1.0);
+                    brain.bar_click(x as f32 / bs, y as f32 / bs, now);
                     bar_dirty = true;
                 }
                 Ev::Clip(t) => brain.on_clip(t, now),
@@ -753,12 +773,22 @@ fn main() {
             None => win.sprite(1, None, &ball_cv, true),
         }
         if brain.bar_open() {
+            let (bw, bh) = brain.bar_size();
             if bar_ui.is_none() {
                 let bs = win.bar_scale();
-                let u = ui::Ui::new(brain::BAR_W, brain::BAR_H, bs);
+                let u = ui::Ui::new(bw, bh, bs);
                 win.open_bar(u.w, u.h, bs);
                 bar_ui = Some(u);
                 bar_dirty = true;
+            } else if let Some(u) = bar_ui.as_ref() {
+                // the conversation grew (or shrank): resize, keeping the top edge
+                let bs = u.s;
+                if u.h != (bh as f32 * bs) as usize {
+                    let nu = ui::Ui::new(bw, bh, bs);
+                    win.resize_bar(nu.w, nu.h, bs);
+                    bar_ui = Some(nu);
+                    bar_dirty = true;
+                }
             }
             if bar_dirty || last_bar_draw.elapsed() >= Duration::from_millis(250) {
                 bar_dirty = false;

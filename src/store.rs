@@ -71,6 +71,8 @@ pub struct Config {
     pub birthday: Option<(u32, u32)>,
     pub sabotage: bool,
     pub hotkeys: bool,
+    /// opens the chat with Poko from anywhere ("alt+space", "super+space", "f12"…)
+    pub chat_key: String,
     pub telemetry: bool,
     pub thought_capture: bool,
 }
@@ -129,6 +131,11 @@ sabotage = true
 # Alt+T tidy windows.
 hotkeys = true
 
+# The shortcut that opens the chat with Poko (KRunner/Spotlight style). Examples:
+# ctrl+alt+space, alt+space, super+space, ctrl+grave, f12. On Wayland desktops bind
+# `poko chat` to a key in your system settings instead (Poko can't grab keys there).
+chat_key = ctrl+alt+space
+
 # CPU temperature, battery and rogue-process radar (reads /proc & /sys).
 telemetry = true
 
@@ -181,6 +188,7 @@ impl Config {
             water_every: get(&m, "water_every", 60.0f64).max(0.0),
             sabotage: get(&m, "sabotage", true),
             hotkeys: get(&m, "hotkeys", true),
+            chat_key: m.get("chat_key").cloned().unwrap_or_else(|| "ctrl+alt+space".into()),
             telemetry: get(&m, "telemetry", true),
             thought_capture: get(&m, "thought_capture", false),
             birthday: m.get("birthday").and_then(|b| {

@@ -143,6 +143,23 @@ fn main() {
                     }
                 }
             }
+            "chord" => {
+                // chord MOD KEY  (mods: ctrl, alt, shift, super; key: space or a letter)
+                let m = it.next().expect("chord MOD KEY").clone();
+                let k = it.next().expect("chord MOD KEY").clone();
+                let msym: u32 = match m.as_str() { "ctrl" => 0xffe3, "alt" => 0xffe9, "shift" => 0xffe1, _ => 0xffeb };
+                let ksym: u32 = if k == "space" { 0x20 } else { k.chars().next().unwrap() as u32 };
+                let setup = conn.setup();
+                let (lo, hi) = (setup.min_keycode, setup.max_keycode);
+                let map = conn.get_keyboard_mapping(lo, hi - lo + 1).unwrap().reply().unwrap();
+                let per = map.keysyms_per_keycode as usize;
+                let kc = |sym: u32| map.keysyms.chunks(per).position(|c| c.contains(&sym)).map(|i| i as u8 + lo).expect("keycode");
+                let (mk, kk) = (kc(msym), kc(ksym));
+                conn.xtest_fake_input(KEY_PRESS_EVENT, mk, 0, root, 0, 0, 0).unwrap();
+                conn.xtest_fake_input(KEY_PRESS_EVENT, kk, 0, root, 0, 0, 0).unwrap();
+                conn.xtest_fake_input(KEY_RELEASE_EVENT, kk, 0, root, 0, 0, 0).unwrap();
+                conn.xtest_fake_input(KEY_RELEASE_EVENT, mk, 0, root, 0, 0, 0).unwrap();
+            }
             "sleep" => {
                 conn.flush().unwrap();
                 std::thread::sleep(std::time::Duration::from_millis(num(it.next()) as u64));

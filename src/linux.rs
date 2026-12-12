@@ -46,6 +46,7 @@ pub struct Window {
     bar_grabbed: bool,
     bar_tries: u32,
     bar_prev32: Vec<u32>,
+    bar_size: (usize, usize),
     keymap: Vec<[u32; 2]>,
     min_keycode: u8,
     clip_wait: u8,
@@ -54,6 +55,8 @@ pub struct Window {
     pending: Option<Event>,
     menu_wins: Vec<MenuWin>,
     dirty_rows: Vec<bool>,
+    /// the chat shortcut: (keycode, modifier mask)
+    chat_key: Option<(u8, u16)>,
     /// pixels sent to X so far (profiling)
     pub uploaded: u64,
     pub presents: u64,
@@ -142,6 +145,7 @@ impl Window {
             bar_grabbed: false,
             bar_tries: 0,
             bar_prev32: Vec::new(),
+            bar_size: (0, 0),
             keymap: Vec::new(),
             min_keycode: 8,
             clip_wait: 0,
@@ -149,6 +153,7 @@ impl Window {
             pending: None,
             menu_wins: Vec::new(),
             dirty_rows: Vec::new(),
+            chat_key: None,
             uploaded: 0,
             presents: 0,
             exposes: 0,
@@ -235,6 +240,16 @@ impl Window {
 
             let sprite = |w: u32| self.sprites[1].as_ref().map(|s| s.id) == Some(w);
             let menu_open = !self.menu_wins.is_empty();
+            // the chat shortcut wins everywhere (it also closes an open chat)
+            if let Event::KeyPress(e) = &ev {
+                let ignore = u16::from(ModMask::LOCK | ModMask::M2);
+                if let Some((kc, m)) = self.chat_key {
+                    if e.detail == kc && (u16::from(e.state) & !ignore & 0xff) == m {
+                        out.push(Ev::Hotkey(' '));
+                        continue;
+                    }
+                }
+            }
             match ev {
                 // while the popup menu is open it gets all pointer + key input
                 Event::MotionNotify(e) if menu_open => out.push(Ev::MenuMotion { rx: e.root_x as i32, ry: e.root_y as i32 }),
@@ -260,7 +275,11 @@ impl Window {
                         out.push(Ev::BarKey(k));
                     }
                 }
-                Event::ButtonPress(e) if Some(e.event) == self.bar => {}
+                Event::ButtonPress(e) if Some(e.event) == self.bar => {
+                    if e.detail == 1 {
+                        out.push(Ev::BarDown { x: e.event_x as i32, y: e.event_y as i32 });
+                    }
+                }
                 Event::Expose(e) if Some(e.window) == self.bar => self.bar_prev32.clear(),
                 Event::ButtonPress(e) if sprite(e.event) && e.detail == 1 => out.push(Ev::ToyDown { rx: e.root_x as i32, ry: e.root_y as i32 }),
                 Event::MotionNotify(e) if sprite(e.event) => out.push(Ev::ToyMotion { rx: e.root_x as i32, ry: e.root_y as i32 }),
@@ -816,7 +835,7 @@ impl Window {
     }
 
     /// Global hotkeys (Alt+L/P/S/B/N/F/M/T) and keystroke-cadence events.
-    pub fn setup_extras(&mut self, hotkeys: bool) {
+    pub fn setup_extras(&mut self, hotkeys: bool, chat: Option<&crate::keys::Shortcut>) {
         let (min, max) = (self.conn.setup().min_keycode, self.conn.setup().max_keycode);
         if let Some(r) = self.conn.get_keyboard_mapping(min, max - min + 1).ok().and_then(|c| c.reply().ok()) {
             let per = r.keysyms_per_keycode.max(1) as usize;
@@ -834,6 +853,23 @@ impl Window {
                             self.keys.push((kc, ch));
                         }
                     }
+                }
+            }
+        }
+        // the chat shortcut (any modifiers you like)
+        if let Some(k) = chat {
+            let sym = k.x11_keysym().unwrap_or(0x20);
+            if let Some(i) = self.keymap.iter().position(|s| s[0] == sym || s[1] == sym) {
+                let kc = self.min_keycode + i as u8;
+                let mut m = 0u16;
+                for (on, bit) in [(k.ctrl, ModMask::CONTROL), (k.alt, ModMask::M1), (k.shift, ModMask::SHIFT), (k.sup, ModMask::M4)] {
+                    if on {
+                        m |= u16::from(bit);
+                    }
+                }
+                self.chat_key = Some((kc, m));
+                for extra in [ModMask::from(0u16), ModMask::LOCK, ModMask::M2, ModMask::LOCK | ModMask::M2] {
+                    let _ = self.conn.grab_key(false, self.root, ModMask::from(m) | extra, kc, GrabMode::ASYNC, GrabMode::ASYNC);
                 }
             }
         }
@@ -1188,26 +1224,44 @@ impl Window {
                 .background_pixel(0xfbfbfd)
                 .event_mask(EventMask::KEY_PRESS | EventMask::BUTTON_PRESS | EventMask::EXPOSURE),
         );
-        if self.has_shape {
-            // rounded corners
-            let r = (18.0 * s) as i32;
-            let mut rects = Vec::new();
-            for yy in 0..h as i32 {
-                let dy = if yy < r { r - yy } else if yy >= h as i32 - r { yy - (h as i32 - r - 1) } else { 0 };
-                let inset = if dy > 0 { r - (((r * r - dy * dy) as f32).max(0.0).sqrt() as i32) } else { 0 };
-                rects.push(Rectangle { x: inset as i16, y: yy as i16, width: (w as i32 - 2 * inset).max(1) as u16, height: 1 });
-            }
-            let _ = self.conn.shape_rectangles(shape::SO::SET, shape::SK::BOUNDING, ClipOrdering::YX_BANDED, id, 0, 0, &rects);
-        }
-        let _ = self.conn.change_property8(PropMode::REPLACE, id, AtomEnum::WM_NAME, AtomEnum::STRING, b"Tell Poko");
+        self.round_corners(id, w, h, s);
+        let _ = self.conn.change_property8(PropMode::REPLACE, id, AtomEnum::WM_NAME, AtomEnum::STRING, b"Poko chat");
         let _ = self.conn.map_window(id);
         let _ = self.conn.configure_window(id, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
         let _ = self.conn.flush();
         self.bar = Some(id);
+        self.bar_size = (w, h);
         self.bar_grabbed = false;
         self.bar_tries = 0;
         self.bar_prev32.clear();
         self.grab_bar_keyboard();
+    }
+
+    fn round_corners(&mut self, id: u32, w: usize, h: usize, s: f32) {
+        if !self.has_shape {
+            return;
+        }
+        let r = (18.0 * s) as i32;
+        let rects: Vec<Rectangle> = (0..h as i32)
+            .map(|yy| {
+                let (x0, wd) = crate::menu::corner_inset(w as i32, h as i32, r, yy);
+                Rectangle { x: x0 as i16, y: yy as i16, width: wd as u16, height: 1 }
+            })
+            .collect();
+        let _ = self.conn.shape_rectangles(shape::SO::SET, shape::SK::BOUNDING, ClipOrdering::YX_BANDED, id, 0, 0, &rects);
+    }
+
+    /// The chat grew or shrank: same top edge, new height.
+    pub fn resize_bar(&mut self, w: usize, h: usize, s: f32) {
+        let Some(id) = self.bar else { return };
+        if self.bar_size == (w, h) {
+            return;
+        }
+        self.bar_size = (w, h);
+        let _ = self.conn.configure_window(id, &ConfigureWindowAux::new().width(w as u32).height(h as u32));
+        self.round_corners(id, w, h, s);
+        self.bar_prev32.clear();
+        let _ = self.conn.flush();
     }
 
     fn grab_bar_keyboard(&mut self) {

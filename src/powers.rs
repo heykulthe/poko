@@ -70,7 +70,7 @@ impl Brain {
         self.ask_shown(prompt, prompt, images, now);
     }
 
-    fn chat_push(&mut self, poko: bool, text: &str, note: bool) {
+    pub(super) fn chat_push(&mut self, poko: bool, text: &str, note: bool) {
         self.powers.chat.push_back(ChatMsg { poko, text: text.to_string(), note });
         while self.powers.chat.len() > 200 {
             self.powers.chat.pop_front();
@@ -102,7 +102,9 @@ impl Brain {
         self.powers.confirm = None;
         self.powers.started = now;
         self.bubble_act = None;
-        self.agent_say("💭 thinking…", 60.0);
+        if self.bar.is_none() {
+            self.agent_say("💭 thinking…", 60.0);
+        }
         if self.busy() {
             self.end_fun();
         }
@@ -157,13 +159,14 @@ impl Brain {
         match e {
             AgentEv::Status(s) => {
                 self.powers.status = s.clone();
-                if self.powers.confirm.is_none() {
+                if self.powers.confirm.is_none() && self.bar.is_none() {
                     self.agent_say(&s, 60.0);
                 }
             }
             AgentEv::Text(t) => {
                 self.powers.live.push_str(&t);
-                if self.powers.confirm.is_none() {
+                // (the chat window shows the reply; her bubble only when it's closed)
+                if self.powers.confirm.is_none() && self.bar.is_none() {
                     // the newest words, as they arrive
                     let clean = persona::clean(&self.powers.live);
                     let tail: String = {
@@ -178,8 +181,10 @@ impl Brain {
             AgentEv::Confirm { id, what } => {
                 self.powers.confirm = Some((id, what.clone()));
                 let ask = format!("can i {what}?");
-                self.agent_say(&ask, 180.0);
-                self.bubble_act = Some((talk::BubbleAct::AgentOk(id), self.t + self.secs(180.0) as u64));
+                if self.bar.is_none() {
+                    self.agent_say(&ask, 180.0);
+                    self.bubble_act = Some((talk::BubbleAct::AgentOk(id), self.t + self.secs(180.0) as u64));
+                }
                 self.set_mode(Mode::Attention, 4.0);
                 self.sound(Snd::Mew);
             }
@@ -209,7 +214,11 @@ impl Brain {
                 self.chat_push(true, &clean, false);
                 self.powers.bursts = persona::pages(&clean, BUBBLE_W, BUBBLE_LINES);
                 self.powers.shown = 0;
-                self.show_burst();
+                if self.bar.is_none() {
+                    self.show_burst();
+                } else {
+                    self.bubble = None;
+                }
                 self.set_mode(Mode::Happy, 2.0);
                 self.sound(Snd::Chirp);
                 self.gain(2.0);
@@ -472,50 +481,9 @@ impl Brain {
         crate::utils::open_path(&f);
     }
 
-    /// Chat input (panel): Enter sends to her agent brain, or the pet parser offline.
-    pub fn panel_key(&mut self, st: &mut PanelState, k: talk::Key, now: f64) -> bool {
-        use talk::Key;
-        if st.tab != panel::TAB_CHAT {
-            return false;
-        }
-        match k {
-            Key::Char(c) => {
-                if st.draft.chars().count() < 4000 {
-                    st.draft.push(c);
-                }
-            }
-            Key::Back => {
-                st.draft.pop();
-            }
-            Key::DeleteWord => {
-                let t = st.draft.trim_end().to_string();
-                st.draft = t.rfind(' ').map(|i| t[..=i].to_string()).unwrap_or_default();
-            }
-            Key::ClearLine | Key::Esc => st.draft.clear(),
-            Key::Paste(_) => st.draft.push_str(&crate::utils::clipboard_get().unwrap_or_default().replace('\n', " ")),
-            Key::Enter => self.chat_send(st, now),
-            Key::Up if st.draft.is_empty() => {
-                if let Some(m) = self.powers.chat.iter().rev().find(|m| !m.poko) {
-                    st.draft = m.text.clone();
-                }
-            }
-            _ => return false,
-        }
-        true
-    }
-
-    pub(super) fn chat_send(&mut self, st: &mut PanelState, now: f64) {
-        let d = std::mem::take(&mut st.draft);
-        let d = d.trim();
-        if d.is_empty() {
-            return;
-        }
-        st.scroll = 0;
-        if self.powers.confirm.is_some() || self.powers.ai.resolved().is_none() {
-            self.command(d, now);
-        } else {
-            self.ask(d, now);
-        }
+    /// Typing in the control panel (no text fields there yet).
+    pub fn panel_key(&mut self, _st: &mut PanelState, _k: talk::Key, _now: f64) -> bool {
+        false
     }
 }
 

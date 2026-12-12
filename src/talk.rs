@@ -7,14 +7,40 @@ use crate::text::Weight;
 use crate::ui::{icon, Ui};
 
 /// Logical size of the command bar window.
-pub const BAR_W: usize = 620;
-pub const BAR_H: usize = 124;
+/// The chat launcher (KRunner / Spotlight style): logical width, input row
+/// height, and the most it may grow to.
+pub const BAR_W: usize = 640;
+pub const BAR_H: usize = 64;
+const BAR_MAX_H: f32 = 500.0;
+const BUBBLE_TEXT_W: f32 = 400.0;
 
 pub struct Bar {
     pub text: String,
     pub reply: Option<String>,
     pub hist: Option<usize>,
     pub opened: f64,
+    /// last keypress / click (it closes itself after a quiet while)
+    pub last: f64,
+    /// highlighted suggestion row
+    pub sel: Option<usize>,
+    /// clickable areas from the last draw
+    pub hits: std::cell::RefCell<Vec<((f32, f32, f32, f32), BarHit)>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum BarHit {
+    Allow,
+    Deny,
+    Suggest(usize),
+}
+
+/// What the chat window lists under the input.
+enum BarItem {
+    Msg { poko: bool, text: String, note: bool },
+    Typing(String),
+    Confirm(String),
+    Suggest(usize, String),
+    Hint(String),
 }
 
 pub enum Key {
@@ -42,20 +68,6 @@ pub enum BubbleAct {
     AgentMore,
 }
 
-const EXAMPLES: &[&str] = &[
-    "go to the left",
-    "come here",
-    "follow me",
-    "remind me to stretch in 20 min",
-    "remember the wifi password is on the fridge",
-    "what do you remember?",
-    "play ball",
-    "laser",
-    "nap",
-    "focus 25",
-    "wear the crown",
-    "go up on a window",
-];
 
 impl Brain {
     pub fn bar_open(&self) -> bool {
@@ -64,7 +76,7 @@ impl Brain {
 
     pub(super) fn open_bar(&mut self, now: f64) {
         if self.bar.is_none() {
-            self.bar = Some(Bar { text: String::new(), reply: None, hist: None, opened: now });
+            self.bar = Some(Bar { text: String::new(), reply: None, hist: None, opened: now, last: now, sel: None, hits: Default::default() });
             self.belt = None;
             if self.mode == Mode::Idle && !self.busy() {
                 self.set_mode(Mode::Curious, 2.0);
@@ -72,30 +84,102 @@ impl Brain {
         }
     }
 
+    /// The chat shortcut toggles the window.
+    pub(super) fn toggle_bar(&mut self, now: f64) {
+        if self.bar.is_some() {
+            self.bar = None;
+        } else {
+            self.open_bar(now);
+        }
+    }
+
     pub fn bar_close(&mut self) {
         self.bar = None;
     }
 
-    /// Close a forgotten bar after a while.
+    /// Close a forgotten chat after a quiet while (never mid-task).
     pub(super) fn step_bar(&mut self, now: f64) {
         if let Some(b) = &self.bar {
-            if now - b.opened > 90.0 {
+            if now - b.last > 120.0 && !self.agent_busy() && self.powers.confirm.is_none() {
                 self.bar = None;
             }
         }
     }
 
-    pub fn bar_key(&mut self, k: Key, now: f64) {
-        if self.bar.is_none() {
-            return;
+    fn bar_items(&self) -> Vec<BarItem> {
+        let Some(bar) = &self.bar else { return Vec::new() };
+        let p = &self.powers;
+        let mut v: Vec<BarItem> = p.chat.iter().map(|m| BarItem::Msg { poko: m.poko, text: crate::art::bubble_safe(&m.text), note: m.note }).collect();
+        if let Some((_, what)) = &p.confirm {
+            v.push(BarItem::Confirm(format!("can i {what}?")));
+        } else if self.agent_busy() {
+            let live = crate::agent::persona::clean(&p.live);
+            v.push(BarItem::Typing(crate::art::bubble_safe(if live.is_empty() { &p.status } else { &live })));
         }
+        if v.is_empty() {
+            if bar.text.is_empty() {
+                for (i, (label, _)) in super::powers::PRESETS.iter().enumerate() {
+                    v.push(BarItem::Suggest(i, label.to_string()));
+                }
+            } else {
+                v.push(BarItem::Hint(self.preview(&bar.text)));
+            }
+        }
+        v
+    }
+
+    /// (height, items with their heights) of what fits, newest at the bottom.
+    fn bar_layout(&self) -> (f32, Vec<(BarItem, f32, Vec<String>)>) {
+        let probe = Ui::new(1, 1, 1.0);
+        let mut out = Vec::new();
+        let mut total = 0.0;
+        let room = BAR_MAX_H - BAR_H as f32 - 20.0;
+        for it in self.bar_items().into_iter().rev() {
+            let (h, lines) = match &it {
+                BarItem::Msg { text, note: true, .. } => {
+                    let l = super::panel::wrap_px(&probe, text, 11.0, BAR_W as f32 - 80.0);
+                    (l.len() as f32 * 15.0 + 4.0, l)
+                }
+                BarItem::Msg { text, .. } | BarItem::Typing(text) | BarItem::Confirm(text) => {
+                    let l = if text.is_empty() { Vec::new() } else { super::panel::wrap_px(&probe, text, 14.0, BUBBLE_TEXT_W) };
+                    let extra = match it {
+                        BarItem::Confirm(_) => 40.0,
+                        BarItem::Typing(_) => 18.0,
+                        _ => 0.0,
+                    };
+                    (l.len().max(if matches!(it, BarItem::Typing(_)) { 0 } else { 1 }) as f32 * 19.0 + 18.0 + extra, l)
+                }
+                BarItem::Suggest(..) | BarItem::Hint(_) => (34.0, Vec::new()),
+            };
+            if total + h + 6.0 > room {
+                break;
+            }
+            total += h + 6.0;
+            out.push((it, h, lines));
+        }
+        out.reverse();
+        (if out.is_empty() { 0.0 } else { total + 14.0 }, out)
+    }
+
+    /// The window size (logical) for what's showing right now.
+    pub fn bar_size(&self) -> (usize, usize) {
+        let (h, _) = self.bar_layout();
+        (BAR_W, BAR_H + h.ceil() as usize)
+    }
+
+    pub fn bar_key(&mut self, k: Key, now: f64) {
+        let suggestions = super::powers::PRESETS.len();
+        let quiet = self.powers.chat.is_empty() && !self.agent_busy();
         let Some(bar) = &mut self.bar else { return };
+        bar.last = now;
+        let showing_suggestions = quiet && bar.text.is_empty();
         match k {
             Key::Char(c) => {
-                if bar.text.chars().count() < 200 {
+                if bar.text.chars().count() < 2000 {
                     bar.text.push(c);
                 }
                 bar.reply = None;
+                bar.sel = None;
             }
             Key::Back => {
                 bar.text.pop();
@@ -107,13 +191,30 @@ impl Brain {
                 bar.text.truncate(cut);
             }
             Key::Paste(s) => {
-                let s = if s.is_empty() { self.clip_hist.front().cloned().unwrap_or_default() } else { s };
+                let s = if s.is_empty() { crate::utils::clipboard_get().or_else(|| self.clip_hist.front().cloned()).unwrap_or_default() } else { s };
                 let Some(bar) = &mut self.bar else { return };
-                let s: String = s.chars().filter(|c| !c.is_control()).take(200).collect();
+                let s: String = s.chars().map(|c| if c == '\n' { ' ' } else { c }).filter(|c| !c.is_control()).take(2000).collect();
                 bar.text.push_str(&s);
             }
-            Key::Esc => self.bar = None,
+            Key::Esc => {
+                if self.powers.confirm.is_some() {
+                    self.agent_confirm(false);
+                } else if !bar.text.is_empty() {
+                    bar.text.clear();
+                } else {
+                    self.bar = None;
+                }
+            }
             Key::Left | Key::Right => {}
+            Key::Up | Key::Down if showing_suggestions => {
+                let n = suggestions;
+                bar.sel = Some(match (bar.sel, matches!(k, Key::Up)) {
+                    (None, true) => n - 1,
+                    (None, false) => 0,
+                    (Some(i), true) => (i + n - 1) % n,
+                    (Some(i), false) => (i + 1) % n,
+                });
+            }
             Key::Up | Key::Down => {
                 if self.cmd_hist.is_empty() {
                     return;
@@ -135,58 +236,164 @@ impl Brain {
             Key::Enter => {
                 let text = bar.text.trim().to_string();
                 if text.is_empty() {
-                    self.bar = None;
+                    if self.powers.confirm.is_some() {
+                        self.agent_confirm(true);
+                    } else if let (Some(i), true) = (bar.sel, showing_suggestions) {
+                        bar.sel = None;
+                        self.ask_preset(i, now);
+                    } else if !self.agent_busy() {
+                        self.bar = None;
+                    }
                     return;
                 }
+                bar.text.clear();
+                bar.hist = None;
                 if self.cmd_hist.last() != Some(&text) {
                     self.cmd_hist.push(text.clone());
                     if self.cmd_hist.len() > 30 {
                         self.cmd_hist.remove(0);
                     }
                 }
-                self.bar = None;
-                self.command(&text, now);
+                self.chat_command(&text, now);
             }
         }
     }
 
-    /// Draw the command bar (rounded, macOS spotlight-ish).
+    /// Something typed into the chat: pet commands run locally (and show up in
+    /// the chat too), everything else goes to her agent brain.
+    pub(super) fn chat_command(&mut self, text: &str, now: f64) {
+        let before = self.powers.chat.len();
+        self.bubble = None;
+        self.command(text, now);
+        if self.powers.chat.len() == before {
+            // handled by the pet herself
+            self.chat_push(false, text, false);
+            let said = self.bubble.as_ref().map(|b| crate::art::sentence_case(&b.0).replace('\n', " ")).unwrap_or_else(|| "*does it* 🐾".into());
+            self.chat_push(true, &said, false);
+        }
+    }
+
+    pub fn bar_click(&mut self, x: f32, y: f32, now: f64) {
+        let Some(bar) = &mut self.bar else { return };
+        bar.last = now;
+        let hit = bar.hits.borrow().iter().rev().find(|(r, _)| x >= r.0 && y >= r.1 && x < r.0 + r.2 && y < r.1 + r.3).map(|h| h.1);
+        match hit {
+            Some(BarHit::Allow) => self.agent_confirm(true),
+            Some(BarHit::Deny) => self.agent_confirm(false),
+            Some(BarHit::Suggest(i)) => self.ask_preset(i, now),
+            None => {}
+        }
+    }
+
+    /// Draw the chat window: input on top, iMessage-style bubbles below.
     pub fn bar_render(&self, ui: &mut Ui, now: f64) {
         let Some(bar) = &self.bar else { return };
-        let (w, h) = (BAR_W as f32, BAR_H as f32);
+        let mut hits = bar.hits.borrow_mut();
+        hits.clear();
+        let (w, h) = (ui.w as f32 / ui.s, ui.h as f32 / ui.s);
+        const BG: u32 = 0xfbfbfd;
+        const BLUE: u32 = 0x0a84ff;
+        const GREY: u32 = 0xe9e9eb;
         ui.px.fill(0x000000);
         ui.rrect(0.0, 0.0, w, h, 18.0, 0xc9c9cf);
-        ui.rrect(1.0, 1.0, w - 2.0, h - 2.0, 17.0, 0xfbfbfd);
-        // Poko's paw badge
-        ui.circle(36.0, 38.0, 20.0, 0xffe6cc);
-        icon(ui, "paw", 36.0, 38.0, 11.0, 0xe2843a);
-        let size = 24.0;
+        ui.rrect(1.0, 1.0, w - 2.0, h - 2.0, 17.0, BG);
+        // input row
+        ui.circle(34.0, 32.0, 19.0, 0xffe6cc);
+        icon(ui, "paw", 34.0, 32.0, 10.5, 0xe2843a);
+        let size = 21.0;
+        let blink = ((now - bar.opened) * 2.0) as i64 % 2 == 0;
         if bar.text.is_empty() {
-            ui.text_mid("Tell Poko…", 66.0, 18.0, 40.0, size, Weight::Regular, 0xa1a1a6);
+            let ph = if self.powers.confirm.is_some() { "↵ allow · esc deny" } else if self.agent_busy() { "she's on it… (esc closes, she keeps going)" } else { "Ask Poko anything, or ask her to do it" };
+            ui.text_mid(ph, 64.0, 12.0, 40.0, size, Weight::Regular, 0xa1a1a6);
+            if blink {
+                ui.rrect(63.0, 20.0, 2.0, 24.0, 1.0, BLUE);
+            }
         } else {
-            // keep the end of long input visible
-            let mut shown = bar.text.clone();
-            while ui.text_w(&shown, size, Weight::Regular) > w - 100.0 && !shown.is_empty() {
+            let mut shown = crate::art::bubble_safe(&bar.text);
+            while ui.text_w(&shown, size, Weight::Regular) > w - 110.0 && !shown.is_empty() {
                 shown.remove(0);
             }
-            ui.text_mid(&shown, 66.0, 18.0, 40.0, size, Weight::Regular, 0x1d1d1f);
-            let cw = ui.text_w(&shown, size, Weight::Regular);
-            if ((now - bar.opened) * 2.0) as i64 % 2 == 0 {
-                ui.rrect(68.0 + cw, 25.0, 2.0, 26.0, 1.0, 0x007aff);
+            ui.text_mid(&shown, 64.0, 12.0, 40.0, size, Weight::Regular, 0x1d1d1f);
+            if blink {
+                let cw = ui.text_w(&shown, size, Weight::Regular);
+                ui.rrect(66.0 + cw, 20.0, 2.0, 24.0, 1.0, BLUE);
             }
         }
-        if bar.text.is_empty() && ((now - bar.opened) * 2.0) as i64 % 2 == 0 {
-            ui.rrect(66.0, 25.0, 2.0, 26.0, 1.0, 0x007aff);
+        if self.agent_busy() {
+            for i in 0..3 {
+                let on = ((now * 3.0) as i64 % 3) as usize == i;
+                ui.circle(w - 48.0 + i as f32 * 10.0, 32.0, 3.2, if on { 0x8e8e93 } else { 0xd1d1d6 });
+            }
         }
-        ui.rrect(16.0, 72.0, w - 32.0, 1.0, 0.0, 0xe5e5ea);
-        let hint = if bar.text.is_empty() {
-            let i = ((now - bar.opened) / 2.5) as usize % EXAMPLES.len();
-            format!("Try “{}”", EXAMPLES[i])
-        } else {
-            self.preview(&bar.text)
-        };
-        ui.text_mid(&hint, 24.0, 80.0, 30.0, 15.0, Weight::Regular, 0x86868b);
-        ui.text_mid("↵ to send · esc to close", w - 200.0, 80.0, 30.0, 13.0, Weight::Regular, 0xb0b0b5);
+        let (list_h, items) = self.bar_layout();
+        if list_h <= 0.0 {
+            return;
+        }
+        ui.rrect(16.0, BAR_H as f32 - 1.0, w - 32.0, 1.0, 0.0, 0xe5e5ea);
+        // bottom-anchored list
+        let mut y = h - 10.0;
+        for (it, ih, lines) in items.iter().rev() {
+            y -= ih;
+            match it {
+                BarItem::Msg { note: true, .. } => {
+                    for (i, l) in lines.iter().enumerate() {
+                        let tw = ui.text_w(l, 11.0, Weight::Regular);
+                        ui.text(l, (w - tw) / 2.0, y + 1.0 + i as f32 * 15.0, 11.0, Weight::Regular, 0x8e8e93);
+                    }
+                }
+                BarItem::Msg { .. } | BarItem::Typing(_) | BarItem::Confirm(_) => {
+                    let poko = !matches!(it, BarItem::Msg { poko: false, .. });
+                    let tw = lines.iter().map(|l| ui.text_w(l, 14.0, Weight::Regular)).fold(0.0, f32::max);
+                    let bw = match it {
+                        BarItem::Confirm(_) => tw.max(190.0) + 26.0,
+                        BarItem::Typing(_) => tw.max(34.0) + 26.0,
+                        _ => tw + 26.0,
+                    };
+                    let (bx, bg, fg) = if poko { (18.0, GREY, 0x1d1d1f) } else { (w - 18.0 - bw, BLUE, 0xffffff) };
+                    ui.rrect(bx, y, bw, *ih, 18.0, bg);
+                    // the little tail at the bottom corner
+                    if poko {
+                        ui.poly(&[(bx + 2.0, y + ih - 14.0), (bx + 14.0, y + ih - 2.0), (bx - 5.0, y + ih + 0.5)], bg);
+                    } else {
+                        ui.poly(&[(bx + bw - 2.0, y + ih - 14.0), (bx + bw - 14.0, y + ih - 2.0), (bx + bw + 5.0, y + ih + 0.5)], bg);
+                    }
+                    for (i, l) in lines.iter().enumerate() {
+                        ui.text(l, bx + 13.0, y + 9.0 + i as f32 * 19.0, 14.0, Weight::Regular, fg);
+                    }
+                    if let BarItem::Typing(_) = it {
+                        let dy = y + ih - 18.0;
+                        for i in 0..3 {
+                            let on = ((now * 3.0) as i64 % 3) as usize == i;
+                            ui.circle(bx + 18.0 + i as f32 * 10.0, dy, 3.6, if on { 0x8e8e93 } else { 0xc7c7cc });
+                        }
+                    }
+                    if let BarItem::Confirm(_) = it {
+                        let by = y + ih - 36.0;
+                        ui.rrect(bx + 12.0, by, 96.0, 26.0, 13.0, 0x34c759);
+                        ui.text_mid("Allow  ↵", bx + 26.0, by, 26.0, 12.5, Weight::Semibold, 0xffffff);
+                        hits.push(((bx + 12.0, by, 96.0, 26.0), BarHit::Allow));
+                        ui.rrect(bx + 116.0, by, 84.0, 26.0, 13.0, 0xd1d1d6);
+                        ui.rrect(bx + 117.0, by + 1.0, 82.0, 24.0, 12.0, 0xffffff);
+                        ui.text_mid("Deny  esc", bx + 130.0, by, 26.0, 12.5, Weight::Semibold, 0x1d1d1f);
+                        hits.push(((bx + 116.0, by, 84.0, 26.0), BarHit::Deny));
+                    }
+                }
+                BarItem::Suggest(i, label) => {
+                    let sel = bar.sel == Some(*i);
+                    if sel {
+                        ui.rrect(10.0, y, w - 20.0, 32.0, 8.0, BLUE);
+                    }
+                    ui.circle(32.0, y + 16.0, 10.0, if sel { 0xffffff } else { 0xffe6cc });
+                    icon(ui, "spark", 32.0, y + 16.0, 6.0, if sel { BLUE } else { 0xe2843a });
+                    ui.text_mid(label, 52.0, y, 32.0, 14.0, Weight::Regular, if sel { 0xffffff } else { 0x1d1d1f });
+                    hits.push(((10.0, y, w - 20.0, 32.0), BarHit::Suggest(*i)));
+                }
+                BarItem::Hint(t) => {
+                    ui.text_mid(&format!("↵  {t}"), 24.0, y, 32.0, 13.5, Weight::Regular, 0x86868b);
+                }
+            }
+            y -= 6.0;
+        }
     }
 
     /// What she thinks you mean, while you type.
@@ -199,10 +406,10 @@ impl Brain {
             "She'll remember that for you".into()
         } else if has("follow") {
             "She'll follow your cursor until you say “stay”".into()
-        } else if has("come") || has("here") {
+        } else if t.split_whitespace().count() <= 2 && (has("come") || has("here")) {
             "She'll come to your cursor".into()
-        } else if has("left") || has("right") || has("center") || has("middle") || has("corner") {
-            "She'll walk over there".into()
+        } else if self.powers.ai.resolved().is_some() {
+            format!("Ask Poko ({})", self.brain_label())
         } else {
             "Press ↵ and she'll do her best".into()
         }

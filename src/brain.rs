@@ -25,7 +25,7 @@ use world::{Air, Belt, Nav, Why};
 mod talk;
 #[path = "powers.rs"]
 pub(crate) mod powers;
-pub use talk::{Key, BAR_H, BAR_W};
+pub use talk::Key;
 use talk::{Bar, BubbleAct};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -2590,6 +2590,7 @@ THANK YOU ♥".into(), 3.0));
                 let txt = format!("{b} {rest}");
                 self.command(txt.trim(), now);
             }
+            ("chat", _) => self.toggle_bar(now),
             ("ask", _) => {
                 let txt = format!("{b} {rest}");
                 self.ask(txt.trim(), now);
@@ -2834,6 +2835,12 @@ THANK YOU ♥".into(), 3.0));
     }
 
     pub fn on_hotkey(&mut self, k: char, now: f64) {
+        if k == ' ' {
+            // the chat shortcut opens / closes the chat window
+            self.close_menu();
+            self.toggle_bar(now);
+            return;
+        }
         let a = match k {
             'l' => Act::Laser,
             'p' => Act::Alchemy,
@@ -5498,6 +5505,7 @@ impl Config {
             birthday: None,
             sabotage: true,
             hotkeys: false,
+            chat_key: "ctrl+alt+space".into(),
             telemetry: false,
             thought_capture: false,
         }
@@ -5716,10 +5724,20 @@ mod tests {
         for c in "come here".chars() {
             b.bar_key(Key::Char(c), now);
         }
+        let (_, h0) = b.bar_size();
         b.bar_key(Key::Enter, now);
-        assert!(!b.bar_open());
-        assert!(b.nav.is_some());
-        let mut ui = crate::ui::Ui::new(BAR_W, BAR_H, 1.0);
+        assert!(b.bar_open(), "the chat stays open like a messenger");
+        assert!(b.nav.is_some(), "a pet command still runs locally");
+        assert!(b.powers.chat.iter().any(|m| !m.poko && m.text == "come here"), "and shows up in the chat");
+        assert!(b.bar_size().1 >= h0, "the window grows with the conversation");
+        let mut ui = crate::ui::Ui::new(b.bar_size().0, b.bar_size().1, 1.0);
+        b.bar_render(&mut ui, now);
+        b.bar_key(Key::Esc, now);
+        assert!(!b.bar_open(), "esc closes it");
+        b.on_hotkey(' ', now);
+        assert!(b.bar_open(), "the shortcut opens it");
+        b.on_hotkey(' ', now);
+        assert!(!b.bar_open(), "and closes it again");
         b.act(Act::TalkBar, now);
         b.bar_render(&mut ui, now);
         // every activity level runs for a while without trouble

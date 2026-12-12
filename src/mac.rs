@@ -487,6 +487,12 @@ impl Window {
                     out.extend(mac_keys(&ev).into_iter().map(Ev::BarKey));
                     continue;
                 }
+                if ev_win == Some(Retained::as_ptr(b)) && ty == NSEventType::LeftMouseDown {
+                    let loc = ev.locationInWindow();
+                    let ph = b.contentView().map(|v| v.frame().size.height).unwrap_or(0.0);
+                    let sc = b.backingScaleFactor();
+                    out.push(Ev::BarDown { x: (loc.x * sc) as i32, y: ((ph - loc.y) * sc) as i32 });
+                }
             }
             // the ball: grab, drag, throw
             if let Some(sp) = &self.sprites[1] {
@@ -555,6 +561,9 @@ impl Window {
             }
         }
         let hits = HOTKEY_HITS.swap(0, Ordering::SeqCst);
+        if hits & (1 << 31) != 0 {
+            out.push(Ev::Hotkey(' '));
+        }
         for (i, &(_, c)) in HOTKEYS.iter().enumerate() {
             if hits & (1 << i) != 0 {
                 out.push(Ev::Hotkey(c));
@@ -701,6 +710,20 @@ impl Window {
         self.bar_prev32.clear();
     }
 
+    /// The chat grew or shrank: same top edge, new height.
+    pub fn resize_bar(&mut self, w: usize, h: usize, s: f32) {
+        let Some((b, view, ph, _)) = &mut self.bar else { return };
+        let (pw, nh) = (w as f64 / s as f64, h as f64 / s as f64);
+        let f = b.frame();
+        let top = f.origin.y + f.size.height;
+        let content = NSRect::new(NSPoint::new(f.origin.x, top - nh), NSSize::new(pw, nh));
+        let fr = b.frameRectForContentRect(content);
+        b.setFrame_display(NSRect::new(NSPoint::new(f.origin.x, top - fr.size.height), fr.size), true);
+        view.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(pw, nh)));
+        *ph = nh;
+        self.bar_prev32.clear();
+    }
+
     pub fn present_bar(&mut self, ui: &crate::ui::Ui) {
         if self.bar_prev32 == ui.px {
             return;
@@ -803,7 +826,7 @@ impl Window {
     }
 
     /// Global Ctrl+Option hotkeys (Carbon; needs no accessibility permission).
-    pub fn setup_extras(&mut self, hotkeys: bool) {
+    pub fn setup_extras(&mut self, hotkeys: bool, chat: Option<&crate::keys::Shortcut>) {
         if !hotkeys {
             return;
         }
@@ -812,10 +835,19 @@ impl Window {
             let spec = EventTypeSpec { class: fourcc(b"keyb"), kind: 5 }; // kEventHotKeyPressed
             let mut handler_ref: *mut c_void = std::ptr::null_mut();
             InstallEventHandler(target, on_hotkey, 1, &spec, std::ptr::null_mut(), &mut handler_ref);
-            for (i, &(code, _)) in HOTKEYS.iter().enumerate() {
+            for (i, &(code, ch)) in HOTKEYS.iter().enumerate() {
+                if ch == ' ' && chat.is_some() {
+                    continue; // the chat has its own shortcut
+                }
                 let mut r: *mut c_void = std::ptr::null_mut();
                 // controlKey | optionKey
                 RegisterEventHotKey(code, 0x1000 | 0x0800, EventHotKeyID { signature: fourcc(b"poko"), id: i as u32 }, target, 0, &mut r);
+            }
+            if let Some(k) = chat {
+                if let Some(code) = k.mac_keycode() {
+                    let mut r: *mut c_void = std::ptr::null_mut();
+                    RegisterEventHotKey(code, k.mac_mods(), EventHotKeyID { signature: fourcc(b"poko"), id: 31 }, target, 0, &mut r);
+                }
             }
         }
     }

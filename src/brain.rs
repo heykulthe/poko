@@ -23,6 +23,8 @@ pub use world::{draw_ball, draw_laser, top_edges, Plat};
 use world::{Air, Belt, Nav, Why};
 #[path = "talk.rs"]
 mod talk;
+#[path = "powers.rs"]
+mod powers;
 pub use talk::{Key, BAR_H, BAR_W};
 use talk::{Bar, BubbleAct};
 
@@ -201,6 +203,11 @@ enum Act {
     Explore,
     RememberClip,
     Volume(u32),
+    /// a ready-made request for her agent brain
+    Ask(u8),
+    AgentStop,
+    AgentUndo,
+    AgentReset,
 }
 
 /// Longer activities: games, routines and little adventures.
@@ -514,6 +521,8 @@ pub struct Brain {
     pub panel_tab: Option<usize>,
     last_mode_snd: f64,
     head_y: Cell<i32>,
+    /// her agent brain (superpowers)
+    powers: powers::Powers,
 }
 
 impl Brain {
@@ -654,6 +663,7 @@ impl Brain {
             panel_tab: None,
             last_mode_snd: 0.0,
             head_y: Cell::new(GROUND - 44),
+            powers: powers::Powers::new(crate::agent::config::AiConfig::load()),
         };
         art::set_dog(b.st.species == "dog");
         art::set_style(if b.st.style.is_empty() { &b.cfg.style } else { &b.st.style });
@@ -1537,7 +1547,10 @@ THANK YOU ♥".into(), 3.0));
                     let x = cx + self.rng.range(-14.0, 14.0);
                     self.emit(PK::Sparkle, x, top + 6.0);
                 }
-                if self.t >= self.next_idle && self.drag.is_none() && !self.menu_shown && !self.busy() {
+                // an errand you asked for (walk there, come here) isn't interrupted
+                // by idle whims; neither is a task her agent brain is working on
+                let errand = self.nav.map(|n| matches!(n.why, Why::Command | Why::Come)).unwrap_or(false);
+                if self.t >= self.next_idle && self.drag.is_none() && !self.menu_shown && !self.busy() && !errand && !self.agent_busy() {
                     self.idle_action(now);
                 }
             }
@@ -2566,6 +2579,10 @@ THANK YOU ♥".into(), 3.0));
                 let txt = format!("{b} {rest}");
                 self.command(txt.trim(), now);
             }
+            ("ask", _) => {
+                let txt = format!("{b} {rest}");
+                self.ask(txt.trim(), now);
+            }
             ("say", _) => {
                 let txt = format!("{b} {rest}");
                 self.say(&wrap(&txt, 18, 3), 5.0);
@@ -2696,6 +2713,11 @@ THANK YOU ♥".into(), 3.0));
                 self.bubble_click(now);
                 return;
             }
+        }
+        // clicking her while she waits for a ✔ means ✖
+        if btn == 1 && on_cat && self.powers.confirm.is_some() {
+            self.agent_confirm(false);
+            return;
         }
         // mini-game clicks next
         if btn == 1 {
@@ -3143,7 +3165,22 @@ THANK YOU ♥".into(), 3.0));
             v.push(it("Take a break now", Act::Break).hint(format!("in {m} min")));
         }
         v.push(MenuItem::sep());
-        v.push(it("Tell Poko…", Act::TalkBar).hint(key("Space")));
+        v.push(it("Ask Poko…", Act::TalkBar).hint(key("Space")));
+        let mut powers: Vec<MenuItem> = Vec::new();
+        if self.agent_busy() {
+            powers.push(it("Stop what you're doing", Act::AgentStop));
+            powers.push(MenuItem::sep());
+        }
+        for (i, (label, _)) in powers::PRESETS.iter().enumerate() {
+            powers.push(it(label, Act::Ask(i as u8)));
+        }
+        powers.push(MenuItem::sep());
+        powers.push(it("Undo last file change", Act::AgentUndo));
+        powers.push(it("New chat", Act::AgentReset));
+        powers.push(MenuItem::sep());
+        powers.push(MenuItem::disabled(format!("Brain: {}", self.brain_label())));
+        powers.push(it("AI settings…", Act::Panel));
+        v.push(MenuItem::sub("Powers", powers));
         v.push(it("Come here", Act::ComeHere).hint(key("H")));
         v.push(if self.follow { it("Stay here", Act::Stay) } else { it("Follow me", Act::Follow) });
         v.push(MenuItem::sep());
@@ -3208,7 +3245,7 @@ THANK YOU ♥".into(), 3.0));
             ],
         ));
         v.push(MenuItem::sub(
-            "Tools",
+            "Quick tools",
             vec![
                 it("Clipboard magic", Act::Alchemy).hint(key("P")),
                 it("Copy text from screen", Act::Ocr).hint(key("S")),
@@ -3313,6 +3350,10 @@ THANK YOU ♥".into(), 3.0));
                 self.open_menu(now);
                 return;
             }
+            Act::Ask(i) => self.ask_preset(i as usize, now),
+            Act::AgentStop => self.agent_stop(),
+            Act::AgentUndo => self.agent_undo(),
+            Act::AgentReset => self.agent_reset(),
             Act::Break => self.start_break(now),
             Act::EndBreak => self.end_break(now, true),
             Act::Snooze => self.snooze(now),
@@ -5602,9 +5643,18 @@ mod tests {
         run(&mut b, 20.0, &mut now, &mut cv);
         // commands
         b.command("go to the left", now);
+        let nav0 = b.nav.map(|n| (n.x, n.why));
         run(&mut b, 30.0, &mut now, &mut cv);
         let (lo, hi) = b.x_range();
-        assert!(b.feet().0 < lo + (hi - lo) / 4, "went left");
+        assert!(
+            b.feet().0 < lo + (hi - lo) / 4,
+            "went left: feet {} range {lo}..{hi}, nav after command {nav0:?}, now nav {:?} mode {:?} fun {} air {}",
+            b.feet().0,
+            b.nav.map(|n| (n.x, n.why)),
+            b.mode,
+            b.busy(),
+            b.air.is_some()
+        );
         b.command("remind me to stretch in 1 min", now);
         assert_eq!(b.st.reminders.len(), 1);
         b.command("remember the wifi password is on the fridge", now);

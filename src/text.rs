@@ -133,3 +133,20 @@ pub fn draw(s: &str, x: f32, y: f32, px: f32, w: Weight, mut put: impl FnMut(i32
         prev = Some(c);
     }
 }
+
+/// Whether the UI font can draw this character (emoji usually can't).
+pub fn has_glyph(c: char) -> bool {
+    c.is_whitespace() || font(Weight::Medium).lookup_glyph_index(c) != 0
+}
+
+#[cfg(test)]
+mod glyph_probe {
+    #[test]
+    #[ignore]
+    fn probe() {
+        let s = "✔✖›▸★♥✨🐾💭↩✓✗⌨👀🔍🌐🩺✍📦🛠😿🙅·…—→←↑↓●○◆♪";
+        let ok: String = s.chars().filter(|&c| super::has_glyph(c)).collect();
+        let no: String = s.chars().filter(|&c| !super::has_glyph(c)).collect();
+        eprintln!("HAS: {ok}\nMISSING: {no}");
+    }
+}

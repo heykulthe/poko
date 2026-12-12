@@ -1,6 +1,7 @@
 //! Poko — a tiny low-poly pixel cat that lives in the bottom-right corner of
 //! your screen and pesters you into taking breaks.
 
+mod agent;
 mod art;
 mod menu;
 mod brain;
@@ -238,6 +239,18 @@ fn cli(args: &[String]) -> Option<i32> {
         Some("tell") => {
             let text = args[1..].join(" ");
             if !ipc_send(&format!("tell {text}")) {
+                eprintln!("poko isn't running");
+                return Some(1);
+            }
+            Some(0)
+        }
+        Some("ask") => {
+            let text = args[1..].join(" ");
+            if text.trim().is_empty() {
+                eprintln!("usage: poko ask <anything>   e.g. poko ask why is my laptop hot");
+                return Some(2);
+            }
+            if !ipc_send(&format!("ask {text}")) {
                 eprintln!("poko isn't running");
                 return Some(1);
             }
@@ -530,6 +543,7 @@ fn main() {
         while let Ok(r) = rx.try_recv() {
             brain.on_job(r, now);
         }
+        brain.poll_agent(now);
 
         win.set_hand(brain.hand_cursor());
         // hover/click feedback shows up right away, not on the next tick
@@ -837,6 +851,9 @@ fn main() {
         // socket) or the next deadline, so clicks and hovers are handled at once.
         let cap = if moving || brain.dragging() || brain.lively() {
             Duration::from_millis(16)
+        } else if brain.agent_busy() {
+            // her agent streams replies from another thread
+            Duration::from_millis(60)
         } else if bar_ui.is_some() {
             Duration::from_millis(250)
         } else {

@@ -409,6 +409,28 @@ pub fn draw_text(cv: &mut Canvas, s: &str, x: i32, y: i32, col: u8) {
 }
 
 /// Poko speaks in shouty caps internally; show it in friendly sentence case.
+/// Text the bubble font can draw: common emoji become close glyphs, the rest
+/// are dropped (Inter has no emoji).
+pub fn bubble_safe(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '✔' | '☑' => out.push('✓'),
+            '✖' | '❌' => out.push('✗'),
+            '▸' | '▶' => out.push('›'),
+            '✨' | '⭐' | '🌟' => out.push('★'),
+            '❤' | '💖' | '💕' | '😻' => out.push('♥'),
+            '💭' => out.push('…'),
+            '\u{fe0f}' => {}
+            c if crate::text::has_glyph(c) => out.push(c),
+            _ => {}
+        }
+    }
+    // tidy the gaps dropped emoji leave behind
+    let lines: Vec<String> = out.lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).collect();
+    lines.join("\n")
+}
+
 pub fn sentence_case(s: &str) -> String {
     const KEEP: &[&str] = &["OCR", "XP", "CPU", "PID", "URL", "JWT", "JSON", "ISO", "OK", "LV", "20FT", "20-20-20", "TV", "UI"];
     let mut out = String::with_capacity(s.len());
@@ -505,7 +527,11 @@ pub fn draw_bubble(cv: &mut Canvas, text: &str, cx: i32, bottom: i32) -> (i32, i
 pub fn draw_bubble_ex(cv: &mut Canvas, text: &str, cx: i32, bottom: i32, button: Option<&str>, xr: (i32, i32)) -> (i32, i32, i32, i32) {
     let d = cv.d as f32;
     let size = (4.6 * d).max(11.0);
-    let lines: Vec<String> = sentence_case(text).lines().map(|l| l.to_string()).collect();
+    // legacy lines are written in caps and get sentence case; anything already
+    // mixed-case (her AI replies, file names) is shown exactly as written
+    let shown = if text.chars().any(|c| c.is_lowercase()) { text.to_string() } else { sentence_case(text) };
+    let shown = bubble_safe(&shown);
+    let lines: Vec<String> = shown.lines().map(|l| l.to_string()).collect();
     let (_, lh) = text::metrics(size, Weight::Semibold);
     let lh = lh * 0.98;
     let mut tw = lines.iter().map(|l| text::width(l, size, Weight::Semibold)).fold(0.0, f32::max);

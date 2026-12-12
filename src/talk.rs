@@ -36,6 +36,10 @@ pub enum Key {
 pub enum BubbleAct {
     Copy(String, &'static str),
     Note(String),
+    /// ✔ for a step her agent wants to take
+    AgentOk(u64),
+    /// show the next part of a long reply
+    AgentMore,
 }
 
 const EXAMPLES: &[&str] = &[
@@ -219,6 +223,49 @@ impl Brain {
         self.belt = None;
         if self.mode == Mode::Sleep && !any(&["sleep", "nap"]) {
             self.set_mode(Mode::Idle, 0.0);
+        }
+
+        // --- her agent brain: answers, stop, undo
+        if self.powers.confirm.is_some() {
+            if any(&["yes", "yep", "yeah", "ok", "okay", "sure", "go", "do"]) && t.split_whitespace().count() <= 3 {
+                self.agent_confirm(true);
+                return;
+            }
+            if any(&["no", "nope", "nah", "don't", "dont", "cancel", "stop"]) {
+                self.agent_confirm(false);
+                return;
+            }
+        }
+        if self.agent_busy() && (any(&["stop", "cancel", "abort", "halt"]) && t.split_whitespace().count() <= 3) {
+            self.agent_stop();
+            return;
+        }
+        if t == "undo" || t == "undo that" || t == "undo it" || starts("undo the last") {
+            self.agent_undo();
+            return;
+        }
+        if t == "new chat" || starts("forget our chat") || starts("start over") || t == "reset" {
+            self.agent_reset();
+            return;
+        }
+        if t == "more" && !self.powers.bursts.is_empty() {
+            self.agent_more();
+            return;
+        }
+        if let Some(q) = strip_any(&t, &["ask "]) {
+            let q = raw_tail(raw, q);
+            self.ask(&q, now);
+            return;
+        }
+        // sentences (not pet commands) go to her agent brain when one is hooked up;
+        // the precise memory/reminder phrasings below still work offline
+        let words = t.split_whitespace().count();
+        let pet_phrase = ["remind me", "remember", "note ", "forget", "timer", "set a timer", "go to", "go left", "go right", "come here", "follow me", "wear ", "be a ", "be chill", "be hyper"]
+            .iter()
+            .any(|p| t.starts_with(p));
+        if words >= 6 && !pet_phrase && self.powers.ai.resolved().is_some() {
+            self.ask(raw.trim(), now);
+            return;
         }
 
         // --- memory
@@ -543,7 +590,11 @@ impl Brain {
             }
             return;
         }
-        // no idea: tilt head, keep it as a note if it looks like one
+        // not a pet command: her agent brain takes it, if one is hooked up
+        if self.powers.ai.resolved().is_some() {
+            self.ask(raw.trim(), now);
+            return;
+        }
         self.set_mode(Mode::Curious, 2.5);
         self.say_one(&["MRRP? I DON'T\nGET IT :3", "?? *HEAD TILT*", "HUH? TRY\n\"COME HERE\""], 3.0);
         self.sound(Snd::Mew);
@@ -640,11 +691,6 @@ impl Brain {
         self.sound(Snd::Mew);
         match act {
             Some(act) => {
-                let label = match &act {
-                    BubbleAct::Copy(..) => "",
-                    BubbleAct::Note(_) => "",
-                };
-                let _ = label;
                 self.say(line, 10.0);
                 self.bubble_act = Some((act, self.t + self.secs(10.0) as u64));
             }
@@ -671,6 +717,8 @@ impl Brain {
             BubbleAct::Copy(_, d) if d.starts_with("MINI") => "Minify",
             BubbleAct::Copy(..) => "Decode",
             BubbleAct::Note(_) => "Remember it ♥",
+            BubbleAct::AgentOk(_) => "✓ Do it",
+            BubbleAct::AgentMore => "More ›",
         })
     }
 
@@ -686,6 +734,8 @@ impl Brain {
                 self.gain(1.0);
             }
             BubbleAct::Note(n) => self.remember(&n, now),
+            BubbleAct::AgentOk(_) => self.agent_confirm(true),
+            BubbleAct::AgentMore => self.agent_more(),
         }
     }
 

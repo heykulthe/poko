@@ -25,6 +25,9 @@ pub struct Bar {
     pub sel: Option<usize>,
     /// clickable areas from the last draw
     pub hits: std::cell::RefCell<Vec<((f32, f32, f32, f32), BarHit)>>,
+    /// where the suggestion highlight is drawn (it glides to the selected row)
+    pub sel_y: std::cell::Cell<f32>,
+    pub last_draw: std::cell::Cell<f64>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -36,9 +39,9 @@ pub enum BarHit {
 
 /// What the chat window lists under the input.
 enum BarItem {
-    Msg { poko: bool, text: String, note: bool },
+    Msg { poko: bool, text: String, note: bool, at: f64 },
     Typing(String),
-    Confirm(String),
+    Confirm(String, f64),
     Suggest(usize, String),
     Hint(String),
 }
@@ -76,7 +79,7 @@ impl Brain {
 
     pub(super) fn open_bar(&mut self, now: f64) {
         if self.bar.is_none() {
-            self.bar = Some(Bar { text: String::new(), reply: None, hist: None, opened: now, last: now, sel: None, hits: Default::default() });
+            self.bar = Some(Bar { text: String::new(), reply: None, hist: None, opened: now, last: now, sel: None, hits: Default::default(), sel_y: std::cell::Cell::new(-1.0), last_draw: std::cell::Cell::new(now) });
             self.belt = None;
             if self.mode == Mode::Idle && !self.busy() {
                 self.set_mode(Mode::Curious, 2.0);
@@ -109,9 +112,9 @@ impl Brain {
     fn bar_items(&self) -> Vec<BarItem> {
         let Some(bar) = &self.bar else { return Vec::new() };
         let p = &self.powers;
-        let mut v: Vec<BarItem> = p.chat.iter().map(|m| BarItem::Msg { poko: m.poko, text: crate::art::bubble_safe(&m.text), note: m.note }).collect();
+        let mut v: Vec<BarItem> = p.chat.iter().map(|m| BarItem::Msg { poko: m.poko, text: crate::art::bubble_safe(&m.text), note: m.note, at: m.at }).collect();
         if let Some((_, what)) = &p.confirm {
-            v.push(BarItem::Confirm(format!("can i {what}?")));
+            v.push(BarItem::Confirm(format!("can i {what}?"), p.confirm_at));
         } else if self.agent_busy() {
             let live = crate::agent::persona::clean(&p.live);
             v.push(BarItem::Typing(crate::art::bubble_safe(if live.is_empty() { &p.status } else { &live })));
@@ -140,10 +143,10 @@ impl Brain {
                     let l = super::panel::wrap_px(&probe, text, 11.0, BAR_W as f32 - 80.0);
                     (l.len() as f32 * 15.0 + 4.0, l)
                 }
-                BarItem::Msg { text, .. } | BarItem::Typing(text) | BarItem::Confirm(text) => {
+                BarItem::Msg { text, .. } | BarItem::Typing(text) | BarItem::Confirm(text, _) => {
                     let l = if text.is_empty() { Vec::new() } else { super::panel::wrap_px(&probe, text, 14.0, BUBBLE_TEXT_W) };
                     let extra = match it {
-                        BarItem::Confirm(_) => 40.0,
+                        BarItem::Confirm(..) => 40.0,
                         BarItem::Typing(_) => 18.0,
                         _ => 0.0,
                     };
@@ -285,21 +288,76 @@ impl Brain {
         }
     }
 
+    /// Something in the chat is moving (draw it at full frame rate).
+    pub fn bar_animating(&self, now: f64) -> bool {
+        let Some(bar) = &self.bar else { return false };
+        let fresh = |t: f64| now - t < 0.4;
+        fresh(bar.opened)
+            || self.agent_busy()
+            || self.powers.chat.back().map(|m| fresh(m.at)).unwrap_or(false)
+            || (self.powers.confirm.is_some() && fresh(self.powers.confirm_at))
+            || bar.sel.map(|_| (bar.sel_y.get() - self.sel_target()).abs() > 0.5).unwrap_or(false)
+    }
+
+    fn sel_target(&self) -> f32 {
+        let Some(bar) = &self.bar else { return 0.0 };
+        let (h, items) = self.bar_layout();
+        let mut y = BAR_H as f32 + h - 10.0;
+        let mut out = 0.0;
+        for (it, ih, _) in items.iter().rev() {
+            y -= ih;
+            if let BarItem::Suggest(i, _) = it {
+                if bar.sel == Some(*i) {
+                    out = y;
+                }
+            }
+            y -= 6.0;
+        }
+        out
+    }
+
+    /// Her face for the chat, from what she's doing.
+    fn chat_face(&self, now: f64) -> crate::pfp::Face {
+        use crate::pfp::Face;
+        let p = &self.powers;
+        if p.confirm.is_some() {
+            Face::Surprised
+        } else if self.agent_busy() {
+            if p.live.trim().is_empty() { Face::Thinking } else { Face::Talking }
+        } else if p.chat.back().map(|m| m.poko && now - m.at < 10.0).unwrap_or(false) {
+            p.mood
+        } else if self.mode == Mode::Sleep || self.mode == Mode::Doze {
+            Face::Sleepy
+        } else {
+            Face::Neutral
+        }
+    }
+
     /// Draw the chat window: input on top, iMessage-style bubbles below.
     pub fn bar_render(&self, ui: &mut Ui, now: f64) {
         let Some(bar) = &self.bar else { return };
+        let dt = (now - bar.last_draw.get()).clamp(0.0, 0.1) as f32;
+        bar.last_draw.set(now);
         let mut hits = bar.hits.borrow_mut();
         hits.clear();
         let (w, h) = (ui.w as f32 / ui.s, ui.h as f32 / ui.s);
         const BG: u32 = 0xfbfbfd;
         const BLUE: u32 = 0x0a84ff;
         const GREY: u32 = 0xe9e9eb;
+        let ease = |t: f64| -> f32 {
+            let t = t.clamp(0.0, 1.0) as f32;
+            1.0 - (1.0 - t).powi(3)
+        };
+        let wear = self.pose().wear;
+        ui.alpha = 1.0;
         ui.px.fill(0x000000);
         ui.rrect(0.0, 0.0, w, h, 18.0, 0xc9c9cf);
         ui.rrect(1.0, 1.0, w - 2.0, h - 2.0, 17.0, BG);
-        // input row
-        ui.circle(34.0, 32.0, 19.0, 0xffe6cc);
-        icon(ui, "paw", 34.0, 32.0, 10.5, 0xe2843a);
+        // input row (fades in as the window opens)
+        let open = ease((now - bar.opened) / 0.18);
+        ui.alpha = open;
+        let face = crate::pfp::poko(self.chat_face(now), (40.0 * ui.s) as usize, wear);
+        ui.image(&face.px, face.size, 13.0, 12.0 - (1.0 - open) * 6.0);
         let size = 21.0;
         let blink = ((now - bar.opened) * 2.0) as i64 % 2 == 0;
         if bar.text.is_empty() {
@@ -319,57 +377,83 @@ impl Brain {
                 ui.rrect(66.0 + cw, 20.0, 2.0, 24.0, 1.0, BLUE);
             }
         }
-        if self.agent_busy() {
-            for i in 0..3 {
-                let on = ((now * 3.0) as i64 % 3) as usize == i;
-                ui.circle(w - 48.0 + i as f32 * 10.0, 32.0, 3.2, if on { 0x8e8e93 } else { 0xd1d1d6 });
-            }
-        }
+        ui.alpha = 1.0;
         let (list_h, items) = self.bar_layout();
-        if list_h <= 0.0 {
+        if list_h <= 0.0 || h <= BAR_H as f32 + 2.0 {
             return;
         }
         ui.rrect(16.0, BAR_H as f32 - 1.0, w - 32.0, 1.0, 0.0, 0xe5e5ea);
-        // bottom-anchored list
+        // suggestion highlight glides toward the selected row
+        let target = self.sel_target();
+        if bar.sel.is_some() {
+            let cur = bar.sel_y.get();
+            let next = if cur < 0.0 { target } else { cur + (target - cur) * (1.0 - (-dt * 22.0).exp()) };
+            bar.sel_y.set(next);
+        }
+        // bottom-anchored list (older items scroll up behind the input row)
         let mut y = h - 10.0;
-        for (it, ih, lines) in items.iter().rev() {
+        let n = items.len();
+        for (idx, (it, ih, lines)) in items.iter().enumerate().rev() {
             y -= ih;
+            if y < BAR_H as f32 + 2.0 {
+                break;
+            }
+            // new arrivals slide up and fade in
+            let born = match it {
+                BarItem::Msg { at, .. } => *at,
+                BarItem::Confirm(_, at) => *at,
+                _ => bar.opened,
+            };
+            let e = ease((now - born) / 0.28);
+            ui.alpha = e;
+            let yy = y + (1.0 - e) * 14.0;
+            // her face sits under the last bubble of each run of her messages
+            let next_is_hers = items.get(idx + 1).map(|(n, _, _)| matches!(n, BarItem::Msg { poko: true, note: false, .. } | BarItem::Typing(_) | BarItem::Confirm(..))).unwrap_or(false);
             match it {
                 BarItem::Msg { note: true, .. } => {
                     for (i, l) in lines.iter().enumerate() {
                         let tw = ui.text_w(l, 11.0, Weight::Regular);
-                        ui.text(l, (w - tw) / 2.0, y + 1.0 + i as f32 * 15.0, 11.0, Weight::Regular, 0x8e8e93);
+                        ui.text(l, (w - tw) / 2.0, yy + 1.0 + i as f32 * 15.0, 11.0, Weight::Regular, 0x8e8e93);
                     }
                 }
-                BarItem::Msg { .. } | BarItem::Typing(_) | BarItem::Confirm(_) => {
+                BarItem::Msg { .. } | BarItem::Typing(_) | BarItem::Confirm(..) => {
                     let poko = !matches!(it, BarItem::Msg { poko: false, .. });
                     let tw = lines.iter().map(|l| ui.text_w(l, 14.0, Weight::Regular)).fold(0.0, f32::max);
                     let bw = match it {
-                        BarItem::Confirm(_) => tw.max(190.0) + 26.0,
+                        BarItem::Confirm(..) => tw.max(190.0) + 26.0,
                         BarItem::Typing(_) => tw.max(34.0) + 26.0,
                         _ => tw + 26.0,
                     };
-                    let (bx, bg, fg) = if poko { (18.0, GREY, 0x1d1d1f) } else { (w - 18.0 - bw, BLUE, 0xffffff) };
-                    ui.rrect(bx, y, bw, *ih, 18.0, bg);
-                    // the little tail at the bottom corner
-                    if poko {
-                        ui.poly(&[(bx + 2.0, y + ih - 14.0), (bx + 14.0, y + ih - 2.0), (bx - 5.0, y + ih + 0.5)], bg);
-                    } else {
-                        ui.poly(&[(bx + bw - 2.0, y + ih - 14.0), (bx + bw - 14.0, y + ih - 2.0), (bx + bw + 5.0, y + ih + 0.5)], bg);
+                    let slide = if poko { -(1.0 - e) * 10.0 } else { (1.0 - e) * 10.0 };
+                    let (bx, bg, fg) = if poko { (46.0 + slide, GREY, 0x1d1d1f) } else { (w - 18.0 - bw + slide, BLUE, 0xffffff) };
+                    if poko && !next_is_hers {
+                        let pf = crate::pfp::poko(if matches!(it, BarItem::Typing(_)) { self.chat_face(now) } else { crate::pfp::Face::Neutral }, (26.0 * ui.s) as usize, wear);
+                        ui.image(&pf.px, pf.size, 14.0, yy + ih - 26.0);
+                    }
+                    ui.rrect(bx, yy, bw, *ih, 18.0, bg);
+                    // the little tail at the bottom corner (only on the last bubble of a run)
+                    let tail = if poko { !next_is_hers } else { !matches!(items.get(idx + 1).map(|x| &x.0), Some(BarItem::Msg { poko: false, note: false, .. })) };
+                    if tail && poko {
+                        ui.poly(&[(bx + 2.0, yy + ih - 14.0), (bx + 14.0, yy + ih - 2.0), (bx - 5.0, yy + ih + 0.5)], bg);
+                    } else if tail {
+                        ui.poly(&[(bx + bw - 2.0, yy + ih - 14.0), (bx + bw - 14.0, yy + ih - 2.0), (bx + bw + 5.0, yy + ih + 0.5)], bg);
                     }
                     for (i, l) in lines.iter().enumerate() {
-                        ui.text(l, bx + 13.0, y + 9.0 + i as f32 * 19.0, 14.0, Weight::Regular, fg);
+                        ui.text(l, bx + 13.0, yy + 9.0 + i as f32 * 19.0, 14.0, Weight::Regular, fg);
                     }
                     if let BarItem::Typing(_) = it {
-                        let dy = y + ih - 18.0;
+                        // three dots bouncing in a wave
+                        let dy = yy + ih - 17.0;
                         for i in 0..3 {
-                            let on = ((now * 3.0) as i64 % 3) as usize == i;
-                            ui.circle(bx + 18.0 + i as f32 * 10.0, dy, 3.6, if on { 0x8e8e93 } else { 0xc7c7cc });
+                            let ph = (now * 7.0 - i as f64 * 0.9).sin().max(0.0) as f32;
+                            let c = if ph > 0.5 { 0x8e8e93 } else { 0xb4b4b9 };
+                            ui.circle(bx + 18.0 + i as f32 * 10.0, dy - ph * 3.5, 3.6, c);
                         }
                     }
-                    if let BarItem::Confirm(_) = it {
-                        let by = y + ih - 36.0;
-                        ui.rrect(bx + 12.0, by, 96.0, 26.0, 13.0, 0x34c759);
+                    if let BarItem::Confirm(..) = it {
+                        let by = yy + ih - 36.0;
+                        let pulse = 1.0 + 0.04 * ((now * 4.0).sin() as f32).max(0.0);
+                        ui.rrect(bx + 12.0, by, 96.0 * pulse, 26.0, 13.0, 0x34c759);
                         ui.text_mid("Allow  ↵", bx + 26.0, by, 26.0, 12.5, Weight::Semibold, 0xffffff);
                         hits.push(((bx + 12.0, by, 96.0, 26.0), BarHit::Allow));
                         ui.rrect(bx + 116.0, by, 84.0, 26.0, 13.0, 0xd1d1d6);
@@ -380,18 +464,28 @@ impl Brain {
                 }
                 BarItem::Suggest(i, label) => {
                     let sel = bar.sel == Some(*i);
-                    if sel {
-                        ui.rrect(10.0, y, w - 20.0, 32.0, 8.0, BLUE);
+                    // rows cascade in one after another when the window opens
+                    let e = ease((now - bar.opened - (n - 1 - idx) as f64 * 0.025) / 0.22);
+                    ui.alpha = e;
+                    let yy = y + (1.0 - e) * 8.0;
+                    if sel && (bar.sel_y.get() - target).abs() < 0.5 {
+                        ui.rrect(10.0, yy, w - 20.0, 32.0, 8.0, BLUE);
+                    } else if sel {
+                        ui.alpha = 1.0;
+                        ui.rrect(10.0, bar.sel_y.get(), w - 20.0, 32.0, 8.0, BLUE);
+                        ui.alpha = e;
                     }
-                    ui.circle(32.0, y + 16.0, 10.0, if sel { 0xffffff } else { 0xffe6cc });
-                    icon(ui, "spark", 32.0, y + 16.0, 6.0, if sel { BLUE } else { 0xe2843a });
-                    ui.text_mid(label, 52.0, y, 32.0, 14.0, Weight::Regular, if sel { 0xffffff } else { 0x1d1d1f });
+                    let on = sel && (bar.sel_y.get() - yy).abs() < 12.0;
+                    ui.circle(32.0, yy + 16.0, 10.0, if on { 0xffffff } else { 0xffe6cc });
+                    icon(ui, "spark", 32.0, yy + 16.0, 6.0, if on { BLUE } else { 0xe2843a });
+                    ui.text_mid(label, 52.0, yy, 32.0, 14.0, Weight::Regular, if on { 0xffffff } else { 0x1d1d1f });
                     hits.push(((10.0, y, w - 20.0, 32.0), BarHit::Suggest(*i)));
                 }
                 BarItem::Hint(t) => {
-                    ui.text_mid(&format!("↵  {t}"), 24.0, y, 32.0, 13.5, Weight::Regular, 0x86868b);
+                    ui.text_mid(&format!("↵  {t}"), 24.0, yy, 32.0, 13.5, Weight::Regular, 0x86868b);
                 }
             }
+            ui.alpha = 1.0;
             y -= 6.0;
         }
     }

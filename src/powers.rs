@@ -27,6 +27,8 @@ pub(super) struct ChatMsg {
     pub text: String,
     /// small grey system line (✓ allowed …, stopped)
     pub note: bool,
+    /// when it arrived (for the pop-in animation)
+    pub at: f64,
 }
 
 pub(super) struct Powers {
@@ -41,6 +43,9 @@ pub(super) struct Powers {
     pub status: String,
     /// a step waiting for ✔: (id, what)
     pub confirm: Option<(u64, String)>,
+    pub confirm_at: f64,
+    /// how her last task ended (for her face in the chat)
+    pub mood: crate::pfp::Face,
     /// the finished reply, split into bubble-sized bursts; `shown` = current one
     pub bursts: Vec<String>,
     pub shown: usize,
@@ -52,7 +57,7 @@ pub(super) struct Powers {
 
 impl Powers {
     pub fn new(ai: AiConfig) -> Powers {
-        Powers { ai, chat: Default::default(), handle: None, history: Vec::new(), live: String::new(), status: String::new(), confirm: None, bursts: Vec::new(), shown: 0, last_reply: String::new(), tokens: (0, 0), started: 0.0 }
+        Powers { ai, chat: Default::default(), handle: None, history: Vec::new(), live: String::new(), status: String::new(), confirm: None, confirm_at: 0.0, mood: crate::pfp::Face::Neutral, bursts: Vec::new(), shown: 0, last_reply: String::new(), tokens: (0, 0), started: 0.0 }
     }
 }
 
@@ -71,7 +76,7 @@ impl Brain {
     }
 
     pub(super) fn chat_push(&mut self, poko: bool, text: &str, note: bool) {
-        self.powers.chat.push_back(ChatMsg { poko, text: text.to_string(), note });
+        self.powers.chat.push_back(ChatMsg { poko, text: text.to_string(), note, at: self.now });
         while self.powers.chat.len() > 200 {
             self.powers.chat.pop_front();
         }
@@ -180,6 +185,7 @@ impl Brain {
             }
             AgentEv::Confirm { id, what } => {
                 self.powers.confirm = Some((id, what.clone()));
+                self.powers.confirm_at = now;
                 let ask = format!("can i {what}?");
                 if self.bar.is_none() {
                     self.agent_say(&ask, 180.0);
@@ -211,6 +217,7 @@ impl Brain {
                 let clean = persona::clean(&text);
                 let clean = if clean.is_empty() { "done ✨".to_string() } else { clean };
                 self.powers.last_reply = clean.clone();
+                self.powers.mood = crate::pfp::Face::Happy;
                 self.chat_push(true, &clean, false);
                 self.powers.bursts = persona::pages(&clean, BUBBLE_W, BUBBLE_LINES);
                 self.powers.shown = 0;
@@ -233,6 +240,7 @@ impl Brain {
                     self.say("ok, stopped 🐾", 2.5);
                     self.set_mode(Mode::Idle, 0.0);
                 } else {
+                    self.powers.mood = crate::pfp::Face::Sad;
                     let msg: String = e.chars().take(120).collect();
                     self.chat_push(true, &format!("that broke: {e}"), true);
                     self.agent_say(&format!("mrrp… that broke: {msg}"), 9.0);

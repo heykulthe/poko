@@ -15,6 +15,8 @@ pub struct Ui {
     /// change anything.
     pub dry: bool,
     pub sig: u64,
+    /// opacity multiplier for everything drawn (fades)
+    pub alpha: f32,
 }
 
 #[inline]
@@ -33,7 +35,7 @@ fn mix(dst: u32, src: u32, a: f32) -> u32 {
 impl Ui {
     pub fn new(lw: usize, lh: usize, s: f32) -> Ui {
         let (w, h) = ((lw as f32 * s) as usize, (lh as f32 * s) as usize);
-        Ui { w, h, s, px: vec![0xffffff; w * h], dry: false, sig: 0 }
+        Ui { w, h, s, px: vec![0xffffff; w * h], dry: false, sig: 0, alpha: 1.0 }
     }
 
     /// FNV-1a over the bytes of a draw call (dry runs).
@@ -66,6 +68,7 @@ impl Ui {
 
     #[inline]
     fn put(&mut self, x: i32, y: i32, c: u32, a: f32) {
+        let a = a * self.alpha;
         if self.dry || a <= 0.0 || x < 0 || y < 0 || x as usize >= self.w || y as usize >= self.h {
             return;
         }
@@ -283,6 +286,24 @@ impl Ui {
     pub fn text_mid(&mut self, t: &str, x: f32, y: f32, h: f32, size: f32, w: Weight, c: u32) {
         let (_, lh) = text::metrics(size * self.s, w);
         self.text(t, x, y + (h - lh / self.s) / 2.0, size, w, c);
+    }
+
+    /// Draw an ARGB image (straight alpha) at real-pixel size, top-left at (x, y).
+    pub fn image(&mut self, img: &[u32], iw: usize, x: f32, y: f32) {
+        if self.dry {
+            let b: Vec<u8> = img.iter().step_by(7).flat_map(|v| v.to_le_bytes()).collect();
+            self.mix_sig(&b);
+            return self.mix_f(7, &[x, y, self.alpha], iw as u32);
+        }
+        let (ox, oy) = ((x * self.s).round() as i32, (y * self.s).round() as i32);
+        for (j, row) in img.chunks(iw.max(1)).enumerate() {
+            for (i, &v) in row.iter().enumerate() {
+                let a = (v >> 24) as f32 / 255.0;
+                if a > 0.0 {
+                    self.put(ox + i as i32, oy + j as i32, v & 0xff_ffff, a);
+                }
+            }
+        }
     }
 
     /// Copy a palette canvas (e.g. a Poko render) at real-pixel scale, skipping transparency.

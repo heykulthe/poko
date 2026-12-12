@@ -25,7 +25,7 @@ use world::{Air, Belt, Nav, Why};
 mod talk;
 #[path = "powers.rs"]
 pub(crate) mod powers;
-pub use talk::Key;
+pub use talk::{Key, BAR_H};
 use talk::{Bar, BubbleAct};
 
 #[derive(Clone, Copy, PartialEq, Debug)]

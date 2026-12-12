@@ -765,15 +765,37 @@ impl Brain {
 
     // ------------------------------------------------------------ toy belt
 
-    /// Belt button centres in window-logical coordinates.
+    /// The part of her window that is on screen (window-logical x range).
+    pub(super) fn visible_x(&self) -> (f32, f32) {
+        let s = self.scale.max(1);
+        let lo = ((self.wa.0 - self.win.0) as f32 / s as f32).max(0.0);
+        let hi = ((self.wa.0 + self.wa.2 - self.win.0) as f32 / s as f32).min(W as f32);
+        (lo, hi.max(lo))
+    }
+
+    /// Belt button centres in window-logical coordinates. They stay on the
+    /// visible part of the screen: near an edge the belt wraps into rows.
     pub(super) fn belt_slots(&self) -> Vec<(f32, f32)> {
-        let n = BELT.len() as f32;
-        let span = (n - 1.0) * BELT_GAP;
-        // centred over her head, shifted left so it fits in the window
-        let x0 = (CAT_CX as f32 - span / 2.0).min(W as f32 - 9.0 - span);
+        let n = BELT.len();
+        let (vlo, vhi) = self.visible_x();
+        let (lo, hi) = (vlo + BELT_R + 3.0, (vhi - BELT_R - 3.0).max(vlo + BELT_R + 3.0));
+        let cols = (((hi - lo) / BELT_GAP).floor() as usize + 1).clamp(1, n);
+        let rows = n.div_ceil(cols);
         // just above her head as it was last drawn (lower when she's curled up)
-        let y = (self.head_y.get() as f32 - 10.0).clamp(BELT_R + 10.0, self.head_top() + 6.0);
-        (0..BELT.len()).map(|i| (x0 + i as f32 * BELT_GAP, y + if i % 2 == 1 { -3.0 } else { 0.0 })).collect()
+        let base = (self.head_y.get() as f32 - 10.0).clamp(BELT_R + 10.0 + (rows - 1) as f32 * (BELT_R * 2.0 + 3.0), self.head_top() + 6.0);
+        let mut v = Vec::with_capacity(n);
+        for r in 0..rows {
+            let in_row = (n - r * cols).min(cols);
+            let span = (in_row - 1) as f32 * BELT_GAP;
+            // centred over her head, pushed inwards to stay on screen
+            let x0 = (CAT_CX as f32 - span / 2.0).min(hi - span).max(lo);
+            let y = base - r as f32 * (BELT_R * 2.0 + 3.0);
+            for i in 0..in_row {
+                let k = r * cols + i;
+                v.push((x0 + i as f32 * BELT_GAP, y + if rows == 1 && k % 2 == 1 { -3.0 } else { 0.0 }));
+            }
+        }
+        v
     }
 
     pub(super) fn belt_hit(&self, lx: f32, ly: f32) -> Option<usize> {
@@ -786,8 +808,10 @@ impl Brain {
         let s = self.scale;
         let inside = |b: &Brain, lx: f32, ly: f32| -> bool {
             let cat = (lx - CAT_CX as f32).abs() <= 26.0 && ly >= b.head_y.get() as f32 - 2.0 && ly <= GROUND as f32 + 2.0;
-            let by = b.belt_slots()[0].1;
-            let belt = b.belt.is_some() && ly >= by - 16.0 && ly <= by + 12.0 && lx >= b.belt_slots()[0].0 - 8.0 && lx <= b.belt_slots()[BELT.len() - 1].0 + 8.0;
+            let slots = b.belt_slots();
+            let (x0, x1) = slots.iter().fold((f32::MAX, f32::MIN), |a, s| (a.0.min(s.0), a.1.max(s.0)));
+            let (y0, y1) = slots.iter().fold((f32::MAX, f32::MIN), |a, s| (a.0.min(s.1), a.1.max(s.1)));
+            let belt = b.belt.is_some() && ly >= y0 - 16.0 && ly <= y1 + 12.0 && lx >= x0 - 8.0 && lx <= x1 + 8.0;
             cat || belt
         };
         let p = self.pointer.map(|(px, py)| ((px - self.win.0) as f32 / s as f32, (py - self.win.1) as f32 / s as f32));
@@ -860,7 +884,8 @@ impl Brain {
             let (x, y) = self.belt_slots()[i];
             let label = BELT[i].1;
             let w = art::text_width(label, cv.d);
-            let lx = (x as i32 - w / 2).clamp(1, W as i32 - w - 1);
+            let (vlo, vhi) = self.visible_x();
+            let lx = (x as i32 - w / 2).clamp(vlo as i32 + 1, (vhi as i32 - w - 1).max(vlo as i32 + 1));
             art::draw_text(cv, label, lx, (y - BELT_R - 8.5) as i32, b'o');
         }
     }
@@ -995,5 +1020,33 @@ mod tests {
         let r = [(0, 100, 1000, 500, 1, true), (300, 50, 200, 300, 2, true)];
         let e = top_edges(&r);
         assert_eq!(e, vec![Plat { x0: 0, x1: 300, y: 100, id: 1 }, Plat { x0: 500, x1: 1000, y: 100, id: 1 }, Plat { x0: 300, x1: 500, y: 50, id: 2 }]);
+    }
+}
+
+#[cfg(test)]
+mod belt_tests {
+    use super::*;
+    /// Near a screen edge the toy belt wraps and stays fully on screen.
+    #[test]
+    fn belt_stays_on_screen() {
+        let mut b = Brain::for_preview();
+        let s = b.scale;
+        for wx in [b.min_x(), b.min_x() + 20 * s, b.wa.0 + b.wa.2 / 2, b.wa.0 + b.wa.2 - (CAT_CX + 20) * s] {
+            b.win.0 = wx;
+            let (lo, hi) = b.visible_x();
+            let slots = b.belt_slots();
+            assert_eq!(slots.len(), BELT.len());
+            for (x, y) in &slots {
+                assert!(*x - BELT_R >= lo - 0.5 && *x + BELT_R <= hi + 0.5, "slot x {x} outside visible {lo}..{hi} at win {wx}");
+                assert!(*y - BELT_R >= 0.0, "slot above the window");
+            }
+            // buttons never overlap
+            for i in 0..slots.len() {
+                for j in i + 1..slots.len() {
+                    let d = ((slots[i].0 - slots[j].0).powi(2) + (slots[i].1 - slots[j].1).powi(2)).sqrt();
+                    assert!(d >= BELT_R * 2.0 - 0.5, "slots {i} and {j} overlap");
+                }
+            }
+        }
     }
 }

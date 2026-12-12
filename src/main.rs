@@ -5,6 +5,7 @@ mod agent;
 mod art;
 mod keys;
 mod menu;
+mod pfp;
 mod brain;
 mod cat;
 mod sound;
@@ -460,6 +461,7 @@ fn main() {
     let mut bar_ui: Option<ui::Ui> = None;
     let mut bar_dirty = false;
     let mut last_bar_draw = Instant::now();
+    let mut bar_h = 0.0f32;
     let mut last_plats = Instant::now() - Duration::from_secs(60);
     if args.iter().any(|a| a == "--panel") {
         brain.fx.push(Fx::Panel);
@@ -775,22 +777,35 @@ fn main() {
         if brain.bar_open() {
             let (bw, bh) = brain.bar_size();
             if bar_ui.is_none() {
+                // it opens at the input row's height and grows to fit
                 let bs = win.bar_scale();
-                let u = ui::Ui::new(bw, bh, bs);
+                let u = ui::Ui::new(bw, brain::BAR_H, bs);
                 win.open_bar(u.w, u.h, bs);
                 bar_ui = Some(u);
+                bar_h = brain::BAR_H as f32;
                 bar_dirty = true;
-            } else if let Some(u) = bar_ui.as_ref() {
-                // the conversation grew (or shrank): resize, keeping the top edge
-                let bs = u.s;
-                if u.h != (bh as f32 * bs) as usize {
-                    let nu = ui::Ui::new(bw, bh, bs);
-                    win.resize_bar(nu.w, nu.h, bs);
-                    bar_ui = Some(nu);
-                    bar_dirty = true;
+            }
+            // ease the height toward what the conversation needs
+            let dt = last_bar_draw.elapsed().as_secs_f32().min(0.1);
+            let resizing = (bh as f32 - bar_h).abs() > 0.5;
+            if resizing {
+                bar_h += (bh as f32 - bar_h) * (1.0 - (-dt * 18.0).exp());
+                if (bh as f32 - bar_h).abs() < 1.0 {
+                    bar_h = bh as f32;
+                }
+                let want = bar_h.round() as usize;
+                if let Some(u) = bar_ui.as_ref() {
+                    if (u.h as f32 / u.s).round() as usize != want {
+                        let nu = ui::Ui::new(bw, want, u.s);
+                        win.resize_bar(nu.w, nu.h, nu.s);
+                        bar_ui = Some(nu);
+                        bar_dirty = true;
+                    }
                 }
             }
-            if bar_dirty || last_bar_draw.elapsed() >= Duration::from_millis(250) {
+            let fast = resizing || brain.bar_animating(now);
+            let every = Duration::from_millis(if fast { 16 } else { 250 });
+            if bar_dirty || last_bar_draw.elapsed() >= every {
                 bar_dirty = false;
                 last_bar_draw = Instant::now();
                 if let Some(u) = bar_ui.as_mut() {
@@ -888,6 +903,8 @@ fn main() {
         // Block until input arrives (window events or a `poko …` command on the
         // socket) or the next deadline, so clicks and hovers are handled at once.
         let cap = if moving || brain.dragging() || brain.lively() {
+            Duration::from_millis(16)
+        } else if brain.bar_animating(now_secs()) {
             Duration::from_millis(16)
         } else if brain.agent_busy() {
             // her agent streams replies from another thread

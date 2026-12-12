@@ -27,7 +27,8 @@ curl -fsSL https://poko.cat/install.sh | sh
 ```
 
 It works out your computer, checks what it downloads, puts Poko in `~/.local/bin`, starts her on
-login and adds her to your app launcher. No root.
+login (and brings her back if she ever crashes, via systemd / launchd) and adds her to your app
+launcher. No root.
 
 - **Linux (x86_64, ARM64):** a ready-made binary, SHA-256 checked. Fedora, Ubuntu, Arch, Debian…
   on Xorg, or Wayland through XWayland.

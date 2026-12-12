@@ -64,9 +64,55 @@ pub(super) struct Powers {
     pub ready: std::cell::RefCell<(f64, Vec<bool>, Option<String>)>,
 }
 
+fn chat_file() -> std::path::PathBuf {
+    crate::store::config_dir().join("chat.json")
+}
+
 impl Powers {
+    /// Keep the chat across restarts: the last messages, her conversation
+    /// memory and the CLI session (a private file, never sent anywhere).
+    pub fn save_chat(&self) {
+        if cfg!(test) {
+            return;
+        }
+        let msgs: Vec<serde_json::Value> = self.chat.iter().rev().take(120).rev().map(|m| serde_json::json!({ "poko": m.poko, "text": m.text, "note": m.note, "at": m.at })).collect();
+        let v = serde_json::json!({ "chat": msgs, "history": self.history, "cli": agent::cli::session() });
+        let f = chat_file();
+        let _ = std::fs::create_dir_all(crate::store::config_dir());
+        if std::fs::write(&f, v.to_string()).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+
+    fn load_chat(&mut self) {
+        if cfg!(test) {
+            return;
+        }
+        let Ok(t) = std::fs::read_to_string(chat_file()) else { return };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&t) else { return };
+        for m in v["chat"].as_array().into_iter().flatten() {
+            self.chat.push_back(ChatMsg { poko: m["poko"] == true, text: m["text"].as_str().unwrap_or("").to_string(), note: m["note"] == true, at: m["at"].as_f64().unwrap_or(0.0) });
+        }
+        if let Some(h) = v["history"].as_array() {
+            self.history = h.clone();
+        }
+        if let (Some(b), Some(sid)) = (v["cli"][0].as_str(), v["cli"][1].as_str()) {
+            agent::cli::restore_session(b, sid);
+        }
+    }
+
     pub fn new(ai: AiConfig) -> Powers {
         Powers { ai, chat: Default::default(), handle: None, history: Vec::new(), live: String::new(), status: String::new(), confirm: None, confirm_at: 0.0, mood: crate::pfp::Face::Neutral, bursts: Vec::new(), shown: 0, last_reply: String::new(), tokens: (0, 0), usage: agent::usage::Ledger::load(), started: 0.0, testing: false, test: None, ready: std::cell::RefCell::new((f64::MIN, Vec::new(), None)) }
+            .with_saved_chat()
+    }
+
+    fn with_saved_chat(mut self) -> Powers {
+        self.load_chat();
+        self
     }
 }
 
@@ -272,12 +318,21 @@ impl Brain {
                     return;
                 }
                 self.powers.history = history;
+                self.powers.save_chat();
                 let clean = persona::clean(&text);
                 let clean = if clean.is_empty() { "done ✨".to_string() } else { clean };
                 self.powers.last_reply = clean.clone();
                 self.powers.mood = crate::pfp::Face::Happy;
                 self.st.tasks_done += 1;
+                // the streamed text was already on screen in the typing bubble:
+                // the final reply takes its place without sliding in again
+                let streamed = self.bar.is_some() && !self.powers.live.trim().is_empty();
                 self.chat_push(true, &clean, false);
+                if streamed {
+                    if let Some(m) = self.powers.chat.back_mut() {
+                        m.at -= 1.0;
+                    }
+                }
                 self.powers.bursts = persona::pages(&clean, BUBBLE_W, BUBBLE_LINES);
                 self.powers.shown = 0;
                 if self.bar.is_none() {
@@ -416,6 +471,7 @@ impl Brain {
         self.powers.history.clear();
         self.powers.chat.clear();
         agent::cli::forget_session();
+        self.powers.save_chat();
         self.say("fresh start ✨\n(i forgot our chat)", 2.5);
     }
 

@@ -30,6 +30,8 @@ const CW: f32 = 504.0;
 pub enum Hit {
     Tab(usize),
     Do(Act),
+    /// our own window chrome (Linux): 0 close, 1 minimize, 2 drag the window
+    Chrome(u8),
 }
 
 pub struct PanelState {
@@ -38,11 +40,15 @@ pub struct PanelState {
     /// rows scrolled in long lists (clipboard, memory)
     pub scroll: usize,
     pub(super) hits: Vec<((f32, f32, f32, f32), Hit)>,
+    /// draw our own macOS-style title bar (Linux; macOS has the real one)
+    pub chrome: bool,
+    /// what a click on the chrome asked for (main does it)
+    pub chrome_req: Option<u8>,
 }
 
 impl Default for PanelState {
     fn default() -> Self {
-        PanelState { tab: 0, hover: (-1.0, -1.0), scroll: 0, hits: Vec::new() }
+        PanelState { tab: 0, hover: (-1.0, -1.0), scroll: 0, hits: Vec::new(), chrome: false, chrome_req: None }
     }
 }
 
@@ -51,6 +57,11 @@ impl PanelState {
     /// needs a redraw when this changes.
     pub fn target_at(&self, (x, y): (f32, f32)) -> Option<usize> {
         self.hits.iter().rposition(|(r, _)| x >= r.0 && y >= r.1 && x < r.0 + r.2 && y < r.1 + r.3)
+    }
+
+    /// The rectangle of hit-target `i` (from the last render).
+    pub fn target_rect(&self, i: usize) -> Option<(f32, f32, f32, f32)> {
+        self.hits.get(i).map(|h| h.0)
     }
 
     fn hit(&mut self, r: (f32, f32, f32, f32), h: Hit) -> bool {
@@ -137,18 +148,6 @@ fn bar(ui: &mut Ui, x: f32, y: f32, w: f32, v: f32, c: u32) {
     ui.rrect(x, y, fw, 8.0, 4.0, c);
 }
 
-/// A tile: icon square + title + subtitle.
-fn tile(ui: &mut Ui, st: &mut PanelState, x: f32, y: f32, w: f32, t: &(&str, String, &str, u32, Act)) {
-    let (title, sub, ic, col, act) = t;
-    let hov = st.hit((x, y, w, 56.0), Hit::Do(*act));
-    ui.rrect(x, y, w, 56.0, 10.0, if hov { HOVER } else { CARD });
-    ui.rstroke(x, y, w, 56.0, 10.0, BORDER, 1.0);
-    ui.rrect(x + 12.0, y + 14.0, 28.0, 28.0, 7.0, *col);
-    icon(ui, ic, x + 26.0, y + 28.0, 9.0, 0xffffff);
-    ui.text(title, x + 50.0, y + 11.0, 13.0, Weight::Semibold, TEXT);
-    ui.text(sub, x + 50.0, y + 30.0, 11.0, Weight::Regular, SEC);
-}
-
 pub(super) fn titlecase(s: &str) -> String {
     let lower = s.to_lowercase();
     let mut out = String::new();
@@ -182,18 +181,42 @@ impl Brain {
     pub fn panel_render(&self, ui: &mut Ui, st: &mut PanelState, now: f64) {
         st.hits.clear();
         ui.fill(BG);
-        // ---------------- sidebar (System Settings: profile, then grouped panes)
+        // the title bar strip drags the window (Linux draws its own chrome)
+        if st.chrome {
+            st.hits.push(((0.0, 0.0, PW as f32, 40.0), Hit::Chrome(2)));
+        }
+        // ---------------- sidebar (System Settings: traffic lights, profile, grouped panes)
         ui.rrect(0.0, 0.0, 200.0, PH as f32, 0.0, SIDEBAR);
         ui.rrect(200.0, 0.0, 1.0, PH as f32, 0.0, SIDE_LINE);
+        if st.chrome {
+            // close · minimize · (zoom: fixed size, so greyed like a non-resizable Mac window)
+            let over = st.hit((12.0, 10.0, 60.0, 20.0), Hit::Chrome(9));
+            st.hits.pop();
+            for (i, (c, rim)) in [(0xff5f57u32, 0xe0443eu32), (0xfebc2e, 0xdea123), (0xdcdce0, 0xc8c8cc)].iter().enumerate() {
+                let cx = 20.0 + i as f32 * 20.0;
+                if i < 2 {
+                    st.hits.push(((cx - 8.0, 12.0, 16.0, 16.0), Hit::Chrome(i as u8)));
+                }
+                ui.circle(cx, 20.0, 6.0, *rim);
+                ui.circle(cx, 20.0, 5.4, *c);
+                if over && i == 0 {
+                    ui.seg((cx - 2.2, 17.8), (cx + 2.2, 22.2), 1.2, 0x8c1a10);
+                    ui.seg((cx - 2.2, 22.2), (cx + 2.2, 17.8), 1.2, 0x8c1a10);
+                } else if over && i == 1 {
+                    ui.seg((cx - 2.6, 20.0), (cx + 2.6, 20.0), 1.2, 0x985712);
+                }
+            }
+        }
+        let top = 30.0;
         let pose = self.pose();
-        let pfp = crate::pfp::poko(crate::pfp::Face::Happy, (42.0 * ui.s) as usize, pose.wear, pose.pack);
-        ui.image(&pfp.px, pfp.size, 14.0, 16.0);
+        let pfp = crate::pfp::poko(crate::pfp::Face::Happy, (40.0 * ui.s) as usize, pose.wear, pose.pack);
+        ui.image(&pfp.px, pfp.size, 14.0, top + 14.0);
         let lv = self.level();
-        ui.text("Poko", 64.0, 19.0, 14.0, Weight::Semibold, TEXT);
+        ui.text("Poko", 62.0, top + 16.0, 14.0, Weight::Semibold, TEXT);
         let kind = if self.is_dog() { "Corgi" } else { "Ginger cat" };
-        ui.text(&format!("{kind} · Level {lv}"), 64.0, 37.0, 11.0, Weight::Regular, SEC);
-        ui.text(&titlecase(TITLES[(lv - 1) as usize]), 64.0, 51.0, 11.0, Weight::Medium, ACCENT);
-        let mut y = 80.0;
+        ui.text(&format!("{kind} · Level {lv}"), 62.0, top + 34.0, 11.0, Weight::Regular, SEC);
+        ui.text(&titlecase(TITLES[(lv - 1) as usize]), 62.0, top + 48.0, 11.0, Weight::Medium, ACCENT);
+        let mut y = top + 74.0;
         for (i, (name, ic, col)) in TABS.iter().enumerate() {
             // a little gap between groups, like macOS
             if matches!(i, 3 | 6 | 7) {
@@ -572,13 +595,36 @@ impl Brain {
         ui.text("From a terminal: poko tell come here · poko do laser", CX + 4.0, PH as f32 - 30.0, 11.5, Weight::Regular, SEC);
     }
 
-    fn grid(ui: &mut Ui, st: &mut PanelState, y0: f32, items: &[(&str, String, &str, u32, Act)]) {
-        let w = (CW - 16.0) / 3.0;
-        for (i, t) in items.iter().enumerate() {
-            let x = CX + (i % 3) as f32 * (w + 8.0);
-            let y = y0 + (i / 3) as f32 * 64.0;
-            tile(ui, st, x, y, w, t);
+    /// A System Settings group of clickable rows: icon tile, title, subtitle, chevron.
+    fn rows(ui: &mut Ui, st: &mut PanelState, y0: f32, header: &str, items: &[(&str, String, &str, u32, Act)]) -> f32 {
+        let mut y = y0;
+        if !header.is_empty() {
+            ui.text(header, CX + 6.0, y, 11.5, Weight::Semibold, SEC);
+            y += 20.0;
         }
+        let rh = 46.0;
+        card(ui, CX, y, CW, items.len() as f32 * rh);
+        for (i, (t, d, ic, c, a)) in items.iter().enumerate() {
+            let ry = y + i as f32 * rh;
+            let hov = st.hit((CX, ry, CW, rh), Hit::Do(*a));
+            if hov {
+                let (top, bot) = (if i == 0 { 1.0 } else { 0.0 }, if i + 1 == items.len() { 1.0 } else { 0.0 });
+                ui.rrect(CX + 1.0, ry + top, CW - 2.0, rh - top - bot, if top + bot > 0.0 { 9.0 } else { 0.0 }, HOVER);
+            }
+            ui.rrect(CX + 14.0, ry + 10.0, 26.0, 26.0, 6.0, *c);
+            icon(ui, ic, CX + 27.0, ry + 23.0, 8.5, 0xffffff);
+            let maxw = CW - 52.0 - 40.0;
+            ui.text(&ui.fit(t, 13.0, Weight::Regular, maxw), CX + 52.0, ry + 7.0, 13.0, Weight::Regular, TEXT);
+            ui.text(&ui.fit(d, 11.0, Weight::Regular, maxw), CX + 52.0, ry + 25.0, 11.0, Weight::Regular, SEC);
+            // the chevron of a row that opens or does something
+            let (cx, cy) = (CX + CW - 22.0, ry + rh / 2.0);
+            ui.seg((cx - 2.0, cy - 4.5), (cx + 2.5, cy), 1.5, 0xb8b8bd);
+            ui.seg((cx + 2.5, cy), (cx - 2.0, cy + 4.5), 1.5, 0xb8b8bd);
+            if i + 1 < items.len() {
+                ui.hline(CX + 52.0, ry + rh, CW - 52.0, BORDER);
+            }
+        }
+        y + items.len() as f32 * rh
     }
 
     fn page_well(&self, ui: &mut Ui, st: &mut PanelState) {
@@ -596,37 +642,24 @@ impl Brain {
         let mut items = items;
         if crate::sound::SOUND_ENABLED {
             let noise = (if self.noise_on { "Stop noise" } else { "Focus noise" }, if self.noise_on { "Playing" } else { "Rain & brown noise" }.into(), "music", 0xaf52de, Act::PurrNoise);
-            items.insert(5, noise);
+            items.insert(4, noise);
         }
-        Self::grid(ui, st, 84.0, &items);
+        let split = items.len() - 4;
+        let y = Self::rows(ui, st, 76.0, "Rituals", &items[..split]);
+        Self::rows(ui, st, y + 14.0, "Today", &items[split..]);
     }
 
     fn page_tools(&self, ui: &mut Ui, st: &mut PanelState) {
-        let rows: [(&str, &str, &str, u32, Act); 7] = [
-            ("Clipboard magic", "Clean URLs, decode time, cron, JWT, Base64, format JSON, preview colours", "spark", 0xaf52de, Act::Alchemy),
-            ("Copy text from screen", "Drag a box around any text (OCR)", "text", 0x007aff, Act::Ocr),
-            ("Save a thought", "A one-line 'where was I?' note in her orb", "moon", 0xff9500, Act::Soul),
-            ("Notes", "Your markdown scratchpad", "doc", 0x34c759, Act::Scroll),
-            ("Stash copied file", "Move it to ~/PokoVault, neatly named", "box", 0xa2845e, Act::StashFile),
-            ("Tidy screenshots", "Sweep stray screenshots into the vault", "brush", 0x30b0c7, Act::StashShots),
-            ("Tidy windows", "Tile your windows side by side", "window", 0x5856d6, Act::Tile),
+        let rows: Vec<(&str, String, &str, u32, Act)> = vec![
+            ("Clipboard magic", "Clean URLs, decode time, cron, JWT, Base64, JSON, colours".into(), "spark", 0xaf52de, Act::Alchemy),
+            ("Copy text from screen", "Drag a box around any text (OCR)".into(), "text", 0x007aff, Act::Ocr),
+            ("Save a thought", "A one-line 'where was I?' note in her orb".into(), "moon", 0xff9500, Act::Soul),
+            ("Notes", "Your markdown scratchpad".into(), "doc", 0x34c759, Act::Scroll),
+            ("Stash copied file", "Move it to ~/PokoVault, neatly named".into(), "box", 0xa2845e, Act::StashFile),
+            ("Tidy screenshots", "Sweep stray screenshots into the vault".into(), "brush", 0x30b0c7, Act::StashShots),
+            ("Tidy windows", "Tile your windows side by side".into(), "window", 0x5856d6, Act::Tile),
         ];
-        card(ui, CX, 84.0, CW, rows.len() as f32 * 54.0);
-        for (i, (t, d, ic, c, a)) in rows.iter().enumerate() {
-            let y = 84.0 + i as f32 * 54.0;
-            let hov = st.hit((CX, y, CW, 54.0), Hit::Do(*a));
-            if hov {
-                ui.rrect(CX + 4.0, y + 4.0, CW - 8.0, 46.0, 9.0, HOVER);
-            }
-            ui.rrect(CX + 16.0, y + 13.0, 28.0, 28.0, 7.0, *c);
-            icon(ui, ic, CX + 30.0, y + 27.0, 9.0, 0xffffff);
-            ui.text(t, CX + 56.0, y + 10.0, 13.5, Weight::Semibold, TEXT);
-            ui.text(d, CX + 56.0, y + 29.0, 11.5, Weight::Regular, SEC);
-            ui.text("›", CX + CW - 26.0, y + 13.0, 20.0, Weight::Regular, 0xc7c7cc);
-            if i + 1 < rows.len() {
-                ui.hline(CX + 56.0, y + 54.0, CW - 72.0, BORDER);
-            }
-        }
+        Self::rows(ui, st, 76.0, "", &rows);
     }
 
     fn page_look(&self, ui: &mut Ui, st: &mut PanelState, now: f64) {
@@ -785,6 +818,10 @@ impl Brain {
                 st.scroll = 0;
                 true
             }
+            Some(Hit::Chrome(k)) => {
+                st.chrome_req = Some(k);
+                false
+            }
             Some(Hit::Do(a)) => {
                 self.close_menu();
                 self.act(a, now);
@@ -830,6 +867,49 @@ pub(super) fn wrap_px(ui: &Ui, text: &str, size: f32, maxw: f32) -> Vec<String> 
 }
 
 #[cfg(test)]
+mod partial {
+    use super::*;
+    /// Redrawing only the hovered controls gives exactly the full redraw.
+    #[test]
+    fn hover_redraw_matches_full_redraw() {
+        let b = Brain::for_preview();
+        let now = b.now + 5.0;
+        for tab in [0usize, 5, 6, 7] {
+            for s in [1.0f32, 2.0] {
+                let mut st = PanelState { tab, ..Default::default() };
+                let mut ui = Ui::new(PW, PH, s);
+                b.panel_render(&mut ui, &mut st, now);
+                // hover the first and then the fourth hit target
+                let pick = |st: &PanelState, i: usize| st.target_rect(i).map(|r| (r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)).unwrap();
+                st.hover = pick(&st, 1);
+                b.panel_render(&mut ui, &mut st, now);
+                let (old, new) = (st.target_at(st.hover), st.target_at(pick(&st, 4)));
+                st.hover = pick(&st, 4);
+                let mut clip: Option<(f32, f32, f32, f32)> = None;
+                for r in [old, new].into_iter().flatten().filter_map(|i| st.target_rect(i)) {
+                    let r = (r.0 - 6.0, r.1 - 6.0, r.2 + 12.0, r.3 + 12.0);
+                    clip = Some(match clip {
+                        None => r,
+                        Some(p) => {
+                            let (x0, y0) = (p.0.min(r.0), p.1.min(r.1));
+                            (x0, y0, (p.0 + p.2).max(r.0 + r.2) - x0, (p.1 + p.3).max(r.1 + r.3) - y0)
+                        }
+                    });
+                }
+                ui.set_clip(clip);
+                b.panel_render(&mut ui, &mut st, now);
+                ui.set_clip(None);
+                let mut full = Ui::new(PW, PH, s);
+                let mut st2 = PanelState { tab, hover: st.hover, ..Default::default() };
+                b.panel_render(&mut full, &mut st2, now);
+                let diff = ui.px.iter().zip(&full.px).filter(|(a, b)| a != b).count();
+                assert_eq!(diff, 0, "tab {tab} scale {s}: {diff} px differ");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod preview {
     use super::*;
     /// `POKO_PANEL_PNG=/tmp/panel cargo test --release panel_preview` writes
@@ -841,7 +921,7 @@ mod preview {
         let b = Brain::for_preview();
         let now = b.now + 5.0;
         for tab in 0..TABS.len() {
-            let mut st = PanelState { tab, ..Default::default() };
+            let mut st = PanelState { tab, chrome: true, ..Default::default() };
             let mut ui = Ui::new(PW, PH, 1.5);
             b.panel_render(&mut ui, &mut st, now);
             let mut rgba = Vec::with_capacity(ui.px.len() * 4);

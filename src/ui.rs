@@ -17,6 +17,8 @@ pub struct Ui {
     pub sig: u64,
     /// opacity multiplier for everything drawn (fades)
     pub alpha: f32,
+    /// only these pixels are drawn (x0, y0, x1, y1), for partial redraws
+    pub clip: (i32, i32, i32, i32),
 }
 
 #[inline]
@@ -35,7 +37,23 @@ fn mix(dst: u32, src: u32, a: f32) -> u32 {
 impl Ui {
     pub fn new(lw: usize, lh: usize, s: f32) -> Ui {
         let (w, h) = ((lw as f32 * s) as usize, (lh as f32 * s) as usize);
-        Ui { w, h, s, px: vec![0xffffff; w * h], dry: false, sig: 0, alpha: 1.0 }
+        Ui { w, h, s, px: vec![0xffffff; w * h], dry: false, sig: 0, alpha: 1.0, clip: (0, 0, w as i32, h as i32) }
+    }
+
+    /// Draw only inside this logical rectangle (expanded to whole pixels); `None` = everywhere.
+    pub fn set_clip(&mut self, r: Option<(f32, f32, f32, f32)>) {
+        self.clip = match r {
+            Some((x, y, w, h)) => {
+                let s = self.s;
+                (
+                    ((x * s).floor() as i32).clamp(0, self.w as i32),
+                    ((y * s).floor() as i32).clamp(0, self.h as i32),
+                    (((x + w) * s).ceil() as i32).clamp(0, self.w as i32),
+                    (((y + h) * s).ceil() as i32).clamp(0, self.h as i32),
+                )
+            }
+            None => (0, 0, self.w as i32, self.h as i32),
+        };
     }
 
     /// FNV-1a over the bytes of a draw call (dry runs).
@@ -69,7 +87,8 @@ impl Ui {
     #[inline]
     fn put(&mut self, x: i32, y: i32, c: u32, a: f32) {
         let a = a * self.alpha;
-        if self.dry || a <= 0.0 || x < 0 || y < 0 || x as usize >= self.w || y as usize >= self.h {
+        let (cx0, cy0, cx1, cy1) = self.clip;
+        if self.dry || a <= 0.0 || x < cx0 || y < cy0 || x >= cx1 || y >= cy1 {
             return;
         }
         let i = y as usize * self.w + x as usize;
@@ -80,7 +99,15 @@ impl Ui {
         if self.dry {
             return self.mix_f(0, &[], c);
         }
-        self.px.fill(c);
+        let (x0, y0, x1, y1) = self.clip;
+        if (x0, y0, x1, y1) == (0, 0, self.w as i32, self.h as i32) {
+            self.px.fill(c);
+            return;
+        }
+        for y in y0..y1 {
+            let r = y as usize * self.w;
+            self.px[r + x0 as usize..r + x1 as usize].fill(c);
+        }
     }
 
     /// Signed-distance rounded rectangle with a coverage callback.
@@ -96,8 +123,8 @@ impl Ui {
         let (cx, cy) = ((x + w / 2.0) * s, (y + h / 2.0) * s);
         let (hx, hy) = (w / 2.0 * s, h / 2.0 * s);
         let rr = (r * s).min(hx).min(hy);
-        for py in y0.max(0)..y1.min(self.h as i32) {
-            for px in x0.max(0)..x1.min(self.w as i32) {
+        for py in y0.max(self.clip.1)..y1.min(self.clip.3) {
+            for px in x0.max(self.clip.0)..x1.min(self.clip.2) {
                 let qx = ((px as f32 + 0.5) - cx).abs() - (hx - rr);
                 let qy = ((py as f32 + 0.5) - cy).abs() - (hy - rr);
                 // the sqrt only matters near the rounded corners and edges
@@ -124,7 +151,7 @@ impl Ui {
         let m = (rr - 0.5).min(0.0);
         let (x0, x1) = (((x - 1.0) * s).floor() as i32, ((x + w + 1.0) * s).ceil() as i32);
         let (y0, y1) = (((y - 1.0) * s).floor() as i32, ((y + h + 1.0) * s).ceil() as i32);
-        for py in y0.max(0)..y1.min(self.h as i32) {
+        for py in y0.max(self.clip.1)..y1.min(self.clip.3) {
             let qy = ((py as f32 + 0.5) - cy).abs() - (hy - rr);
             // interior columns for this row (if the row is clear of the corners)
             let (ia, ib) = if qy <= m {
@@ -134,7 +161,7 @@ impl Ui {
                 (1, 0)
             };
             let row = py as usize * self.w;
-            for px in x0.max(0)..x1.min(self.w as i32) {
+            for px in x0.max(self.clip.0)..x1.min(self.clip.2) {
                 if px >= ia && px <= ib {
                     continue;
                 }
@@ -145,9 +172,17 @@ impl Ui {
                     self.put(px, py, c, a);
                 }
             }
-            let (a0, b0) = (ia.max(x0).max(0), ib.min(x1 - 1).min(self.w as i32 - 1));
+            let (a0, b0) = (ia.max(x0).max(self.clip.0), ib.min(x1 - 1).min(self.clip.2 - 1));
             if a0 <= b0 {
-                self.px[row + a0 as usize..=row + b0 as usize].fill(c);
+                if self.alpha >= 0.999 {
+                    self.px[row + a0 as usize..=row + b0 as usize].fill(c);
+                } else {
+                    // fading in: the inside fades with the rim (it used to pop in solid)
+                    let a = self.alpha;
+                    for v in &mut self.px[row + a0 as usize..=row + b0 as usize] {
+                        *v = mix(*v, c, a);
+                    }
+                }
             }
         }
     }
@@ -159,7 +194,35 @@ impl Ui {
 
     pub fn rstroke(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, c: u32, width: f32) {
         let ws = width * self.s;
-        self.sdf_rect(x, y, w, h, r, 1.0, |d| ((0.5 - d).clamp(0.0, 1.0) - (0.5 - d - ws).clamp(0.0, 1.0)).max(0.0), c);
+        let cov = move |d: f32| ((0.5 - d).clamp(0.0, 1.0) - (0.5 - d - ws).clamp(0.0, 1.0)).max(0.0);
+        if self.dry {
+            return self.sdf_rect(x, y, w, h, r, 1.0, cov, c);
+        }
+        // Only the rim: rows away from the top/bottom edges skip their middle
+        // (a card border used to evaluate the distance for every pixel inside).
+        let s = self.s;
+        let (cx, cy) = ((x + w / 2.0) * s, (y + h / 2.0) * s);
+        let (hx, hy) = (w / 2.0 * s, h / 2.0 * s);
+        let rr = (r * s).min(hx).min(hy);
+        let band = ws + 2.0;
+        let (x0, x1) = (((x - 1.0) * s).floor() as i32, ((x + w + 1.0) * s).ceil() as i32);
+        let (y0, y1) = (((y - 1.0) * s).floor() as i32, ((y + h + 1.0) * s).ceil() as i32);
+        for py in y0.max(self.clip.1)..y1.min(self.clip.3) {
+            let dy = ((py as f32 + 0.5) - cy).abs();
+            let qy = dy - (hy - rr);
+            let (ia, ib) = if dy < hy - rr.max(band) - 1.0 { ((cx - hx + band).ceil() as i32, (cx + hx - band).floor() as i32) } else { (1, 0) };
+            for px in x0.max(self.clip.0)..x1.min(self.clip.2) {
+                if px >= ia && px <= ib {
+                    continue;
+                }
+                let qx = ((px as f32 + 0.5) - cx).abs() - (hx - rr);
+                let out = if qx > 0.0 || qy > 0.0 { (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() - rr } else { qx.max(qy) - rr };
+                let a = cov(out);
+                if a > 0.0 {
+                    self.put(px, py, c, a);
+                }
+            }
+        }
     }
 
     /// Soft drop shadow (like NSView shadows).
@@ -211,8 +274,8 @@ impl Ui {
             }
             ins
         };
-        for py in ((y0 * s).floor() as i32).max(0)..((y1 * s).ceil() as i32).min(self.h as i32) {
-            for px in ((x0 * s).floor() as i32).max(0)..((x1 * s).ceil() as i32).min(self.w as i32) {
+        for py in ((y0 * s).floor() as i32).max(self.clip.1)..((y1 * s).ceil() as i32).min(self.clip.3) {
+            for px in ((x0 * s).floor() as i32).max(self.clip.0)..((x1 * s).ceil() as i32).min(self.clip.2) {
                 let mut n = 0;
                 for sy in 0..4 {
                     for sx in 0..4 {
@@ -240,8 +303,8 @@ impl Ui {
         let (y0, y1) = ((ay.min(by) - r - 1.0) as i32, (ay.max(by) + r + 1.0) as i32);
         let (dx, dy) = (bx - ax, by - ay);
         let l2 = (dx * dx + dy * dy).max(1e-6);
-        for py in y0.max(0)..y1.min(self.h as i32) {
-            for px in x0.max(0)..x1.min(self.w as i32) {
+        for py in y0.max(self.clip.1)..y1.min(self.clip.3) {
+            for px in x0.max(self.clip.0)..x1.min(self.clip.2) {
                 let (x, y) = (px as f32 + 0.5, py as f32 + 0.5);
                 let t = (((x - ax) * dx + (y - ay) * dy) / l2).clamp(0.0, 1.0);
                 let (qx, qy) = (ax + dx * t - x, ay + dy * t - y);
@@ -276,6 +339,22 @@ impl Ui {
         for (px, py, cov) in buf {
             self.put(px, py, c, cov as f32 / 255.0);
         }
+    }
+
+    /// `t`, shortened with "…" to fit `maxw`.
+    pub fn fit(&self, t: &str, size: f32, w: Weight, maxw: f32) -> String {
+        if self.text_w(t, size, w) <= maxw {
+            return t.to_string();
+        }
+        let mut v: Vec<char> = t.chars().collect();
+        while !v.is_empty() {
+            v.pop();
+            let c: String = v.iter().collect::<String>().trim_end().to_string() + "…";
+            if self.text_w(&c, size, w) <= maxw {
+                return c;
+            }
+        }
+        "…".into()
     }
 
     pub fn text_w(&self, t: &str, size: f32, w: Weight) -> f32 {
@@ -455,6 +534,22 @@ mod tests {
             for (x, y, w, h, r) in [(3.0, 4.0, 60.0, 40.0, 8.0), (10.5, 20.25, 33.3, 12.0, 6.0), (0.0, 0.0, 120.0, 90.0, 0.0), (50.0, 50.0, 20.0, 20.0, 10.0)] {
                 a.rrect(x, y, w, h, r, 0x336699);
                 b.sdf_rect(x, y, w, h, r, 1.0, |d| (0.5 - d).clamp(0.0, 1.0), 0x336699);
+            }
+            let diff = a.px.iter().zip(&b.px).filter(|(p, q)| p != q).count();
+            assert_eq!(diff, 0, "scale {s}: {diff} px differ");
+        }
+    }
+
+    /// The rim-only stroke draws exactly what the full-area version drew.
+    #[test]
+    fn rstroke_fast_path_matches() {
+        for s in [1.0f32, 2.0, 1.5] {
+            let mut a = Ui::new(160, 120, s);
+            let mut b = Ui::new(160, 120, s);
+            for (x, y, w, h, r, wd) in [(3.0, 4.0, 100.0, 70.0, 10.0, 1.0), (10.5, 20.25, 33.3, 12.0, 6.0, 1.5), (0.0, 0.0, 160.0, 120.0, 0.0, 1.0), (50.0, 50.0, 20.0, 20.0, 10.0, 2.5)] {
+                a.rstroke(x, y, w, h, r, 0x336699, wd);
+                let ws = wd * s;
+                b.sdf_rect(x, y, w, h, r, 1.0, |d| ((0.5 - d).clamp(0.0, 1.0) - (0.5 - d - ws).clamp(0.0, 1.0)).max(0.0), 0x336699);
             }
             let diff = a.px.iter().zip(&b.px).filter(|(p, q)| p != q).count();
             assert_eq!(diff, 0, "scale {s}: {diff} px differ");

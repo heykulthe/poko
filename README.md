@@ -1,202 +1,266 @@
+<div align="center">
+
+<img src="docs/readme/icon.png" width="112" alt="Poko">
+
 # Poko
 
-A little desktop pet for whom your whole screen is home, and who makes sure you take breaks.
-Poko is a ginger cat (or a corgi, if you're a dog person) drawn in a classic comic-strip
-cartoon style. She lives her own life: she wanders along the bottom of the screen, jumps
-up onto your windows and naps on their title bars, rides along when you drag a window,
-falls off when you close it, plays ball by herself, chases butterflies and gets the
-zoomies. She also helps out: she watches what you copy, cleans links and decodes things,
-remembers stuff and reminds you. Every 30–45 minutes she starts nudging you to step away
-from the screen.
+**A tiny desktop cat who makes you take breaks.**
+
+She lives on your whole screen, naps on your windows, cleans your links, remembers things for you,
+and every 30–45 minutes she gets you out of your chair. One 5 MB Rust binary. No account, no telemetry.
+
+[![License: MIT](https://img.shields.io/badge/license-MIT-0a6cff)](LICENSE)
+![Linux · macOS](https://img.shields.io/badge/Linux%20%C2%B7%20macOS-1d1d1f)
+![Rust](https://img.shields.io/badge/Rust-f7a55e)
+[![poko.cat](https://img.shields.io/badge/site-poko.cat-4aa8ff)](https://poko.cat)
+
+[Website](https://poko.cat) · [Install](#install) · [What she does](#what-she-does) · [Optional AI brain](#an-optional-brain) · [Support her](#support-poko)
+
+<img src="docs/readme/banner.jpg" alt="Poko the ginger cartoon cat on a blue sky over green hills" width="900">
+
+</div>
+
+## Install
+
+```sh
+curl -fsSL https://poko.cat/install.sh | sh
+```
+
+It works out your computer, checks what it downloads, puts Poko in `~/.local/bin`, starts her on
+login and adds her to your app launcher. No root.
+
+- **Linux (x86_64, ARM64):** a ready-made binary, SHA-256 checked. Fedora, Ubuntu, Arch, Debian…
+  on Xorg, or Wayland through XWayland.
+- **macOS (Apple silicon or Intel):** builds from source in a couple of minutes, and asks before
+  installing Rust.
+
+**From source:**
+
+```sh
+git clone https://github.com/heykulthe/poko && cd poko && ./install.sh
+```
+
+You need Rust (`rustup`, `sudo dnf install cargo` or `sudo pacman -S rust`).
+
+**Uninstall:** `curl -fsSL https://poko.cat/install.sh | sh -s -- --uninstall` (or `./install.sh --uninstall`).
+Your settings stay in `~/.config/poko` until you delete them.
+
+<details>
+<summary>Optional helpers (used only if they're installed)</summary>
+
+- `notify-send`: break notifications.
+- `pw-play` / `paplay` / `aplay`: sounds.
+- `wl-clipboard` / `xclip`: a few tools (on X11/XWayland she reads and writes the clipboard herself).
+- `tesseract` + `grim`/`slurp`, `maim` or `gnome-screenshot`: copy text from the screen (OCR).
+- `zenity` / `kdialog`: thought capture.
+- `playerctl`: music detection.
+
+macOS uses its built-in tools.
+</details>
+
+## What she does
+
+### Your whole screen is her playground
+
+<img src="docs/readme/roam.gif" alt="Poko roaming the desktop, climbing onto windows" width="720">
+
+The bottom of the screen and the tops of your windows are her floor. She walks, climbs from window
+to window, naps on title bars, rides along when you drag a window, and lands on her feet when you
+close it. On X11/XWayland every X11 window counts; on GNOME Wayland, apps running through XWayland.
+macOS uses every app's windows.
+
+She has a whole life of her own: grooms, loafs, kneads biscuits, stretches, rolls onto her back,
+gets hiccups, chases her tail and butterflies, knocks a mug off the edge, brings you gifts, dances
+when your music plays, gets the zoomies, and sometimes simply becomes bread. A small planner keeps
+it coherent: after a game she rests, a nap is yawn → settle → sleep, waking is stretch → groom.
+
+<table>
+<tr>
+<td width="50%"><img src="docs/readme/fling.gif" alt="Picking Poko up and flinging her across the screen"><br><b>Pick her up, fling her.</b> She always lands on her feet.</td>
+<td width="50%"><img src="docs/readme/laser.gif" alt="Poko chasing a laser dot"><br><b>Laser pointer</b> (Ctrl+Alt+L). She sprints, climbs windows and pounces.</td>
+</tr>
+</table>
+
+| You | Poko |
+|---|---|
+| hover over her | her toys pop up: **laser, ball, treat, food, outfit, talk, settings** |
+| click · double-click · scroll on her | purrs · boop · chin scratches (pet too much and she hisses) |
+| rub the cursor over her head | head scratches |
+| hold her belly | it's a trap (the dog loves it though) |
+| drag | carry her anywhere, drop her on a window, or fling her |
+| tug her tail down | opens your notes |
+| right-click | the menu: Play, Care, Wear, Wellness, Quick tools, Activity… |
+
+**Games:** laser, ball (throw it and watch it bounce off windows), feather wand, catch the fish,
+hide & seek, yarn, cardboard box, catnip, "chase my cursor". Stop any game from the menu, by saying
+"stop", or with `poko do stop`.
+
+### She makes you take breaks
+
+<img src="docs/readme/breaks.jpg" alt="She asks nicely, she peeks at you, the break hex, break time" width="900">
+
+1. **Last 10 minutes:** small hints ("stretch check.", "water now.").
+2. **Break due:** pleading eyes, a meow, a notification, and a peek over the bottom of your screen.
+3. **+3 minutes:** she paws at your window's title bar and wanders across the screen.
+4. **+8 minutes:** the **break hex**. The screen dims and she teleports through rifts in each corner;
+   click her to lift it. Ignore that and she opens a cosy rainy portal, then snatches your cursor and
+   runs off with it in her mouth until you catch her.
+5. **Pet, feed or play with her** to start a 5-minute break. Being away from the keyboard counts too.
+
+Plus Pomodoro focus, box breathing, an 8-move stretch routine she leads, a 20-20-20 eye gym, water
+tracking and rain & brown focus noise. The break hex can be turned off in Settings.
+
+### She's useful on the inside
+
+<img src="docs/readme/talk.gif" alt="Telling Poko to remind you to stretch in 20 minutes" width="720">
+
+Press **Ctrl+Alt+Space** (Ctrl+Option+Space on macOS) and type in plain English, or run `poko tell …`:
+
+| Say | She |
+|---|---|
+| `go to the left` · `go up` · `come down` · `go home` | walks, climbs onto a window, jumps down |
+| `come here` (Ctrl+Alt+H) · `follow me` · `stay` | comes to your cursor, follows it, stays put |
+| `remind me to stretch in 20 min` · `call mom at 15:30` | reminds you with a chime and a notification |
+| `remember the wifi password is on the fridge` · `where is the wifi password?` | remembers it, finds it |
+| `laser` · `play ball` · `zoomies` · `nap` · `dance` · `be a dog` | does it |
+| `be chill` · `be hyper` · `focus` · `break` · `quiet` · `timer 10 min` | changes how she behaves |
+
+**Clipboard helper.** Copy something she can help with and a bubble pops up: a link full of
+trackers → **Clean it**; messy JSON → **Prettify**; a JWT or Base64 → **Decode**; timestamps and cron
+lines explained; colours tint her fur for a moment. History (Ctrl+Alt+V) lives in RAM only and is
+never written to disk; copies your password manager marks as secret are ignored.
+
+**Memory.** Notes and reminders live in a plain text file, `~/.config/poko/memory.txt`, one per line.
+
+**For developers:**
+
+```sh
+poko watch -- cargo build --release   # she naps, then celebrates (or hisses) when it's done
+poko watch --port 3000                # tells you when localhost:3000 is up
+poko say "deploy finished"
+poko tell remind me to push the branch in 30 min
+poko do laser                         # trigger anything; bind these to keyboard shortcuts
+```
+
+**Hardware empathy:** she sweats when the CPU is hot, turns into a ghost on low battery, flags a
+runaway process and offers to pounce on it, and frantic Backspace-mashing gets a calming rain cloud
+(only key *timing* is read, never which keys).
+
+<img src="docs/readme/helper.jpg" alt="Tell her things, she fixes what you copy, remembers stuff, watches your builds" width="900">
+
+### Cat or corgi, dressed for the occasion
 
 ![poses](assets/poses.png)
 
 ![dog](assets/poses-dog.png)
 
-- **Light:** under 1% of one CPU core while she roams (about 3% in the middle of a laser
-  chase), ~36 MB RAM, a single ~3 MB binary. Written in Rust. No GUI toolkit, browser
-  engine, audio library or GPU context.
-- **Platforms:** Linux (Fedora, Arch, Ubuntu…) on Xorg and Wayland (via XWayland), and macOS.
+42 poses drawn live from a vector rig, in a comic or soft style, with grey, orange, black or arcane
+fur. Hats, headphones, crowns and 16 full outfit packs (Cyber Runner, Oni Samurai, Cosmic Wizard,
+Astronaut, Pirate Captain, Plague Doctor…) unlock as your bond grows, through breaks, games, or in
+October.
 
-## Install
+## An optional brain
 
-```sh
-./install.sh            # builds, installs ~/.local/bin/poko, starts on login, launches
-./install.sh --uninstall
-```
+Poko is fully offline by default. Give her a brain and she can look things up, find your files,
+check your system, look at your screen when you allow it, and do chores: media and volume, wifi and
+bluetooth, dark mode and do-not-disturb, windows, downloads, bulk renames. She texts like a small pet,
+**asks before anything risky**, and every change she makes is logged and undoable.
 
-You need Rust (`rustup`, `sudo dnf install cargo` or `sudo pacman -S rust`).
+- **Brains:** Claude (Anthropic API), Claude on Amazon Bedrock, OpenAI, Gemini, or the CLI you're
+  already logged into: Claude Code, Codex or Gemini CLI. Or off.
+- **Keys:** from the usual environment variables (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
+  `GEMINI_API_KEY`), or `keys.txt` (owner-only). For Bedrock, `aws login`, SSO and role profiles
+  just work. Keys are never logged or shown in full.
+- **Watches and schedules:** "tell me when the build goes green", "every weekday at 9, check if my
+  disk is filling up". They keep running after the chat ends.
+- **Chat:** `poko chat` (bind it to a key on Wayland) or `poko ask why is my laptop hot`. Slash
+  commands with a live list: `/new /stop /retry /undo /screen /tokens /model /remember /remind
+  /watches /settings…`
+- **Token tracking:** today, this month and all time, with an estimated cost and an optional
+  monthly cap.
 
-Optional helpers, each used only if it's installed:
-- `notify-send`: break notifications.
-- `pw-play` / `paplay` / `aplay`: sounds.
-- `wl-clipboard` / `xclip`: only for a few tools (Poko reads and writes the clipboard herself on X11/XWayland).
-- `tesseract` + `grim`/`slurp`, `maim` or `gnome-screenshot`: OCR.
-- `zenity` / `kdialog`: thought capture.
-- `playerctl`: music detection.
+### Poko as an MCP server
 
-macOS uses its built-in tools.
-
-## Living with Poko
-
-She runs herself. You only step in for the things an owner would do, right where she is:
-
-| You | Poko |
-|---|---|
-| hover over her | her toys pop up around her head: **laser, ball, treat, food, outfit, talk, settings** |
-| click her | purrs (pet too much and she hisses) |
-| double-click | boop |
-| scroll on her | chin scratches |
-| rub the cursor over her head | head scratches |
-| hold her belly | it's a trap (the dog loves it though) |
-| drag | carry her anywhere; drop her on a window, or **fling her** across the screen |
-| tug her tail down | opens your notes |
-| right-click | a small menu, if you prefer menus |
-
-**Toys:**
-- **Laser** (hover → laser, or Ctrl+Alt+L): a red dot follows your mouse anywhere on screen. She
-  sprints after it, jumps onto windows to reach it and pounces on it. Press it again to put it away.
-- **Ball** (hover → ball): grab it, throw it, watch it bounce off windows. She chases it and bats it back.
-- **Outfit** cycles through the outfits you've unlocked; **treat** and **food** do what you'd think.
-
-**The screen is her world:** the bottom of the screen and the top edges of your windows are
-surfaces she walks on. She climbs from window to window, naps up there, rides along when
-you move a window and falls (and lands on her feet) when you close it. On X11/XWayland all
-X11 windows count. On GNOME Wayland that means apps running through XWayland. macOS uses
-every app's windows.
-
-**Activity level** (control panel → Home): *Chill* (mostly lounging), *Normal*, *Playful*
-(default) or *Hyper*. It decides how often she gets up to something and how much she roams.
-
-**On her own:**
-- **Everyday life:** grooms, yawns, naps curled up, loafs, kneads biscuits, stretches, rolls onto her back.
-- **Mischief:** sneezes, gets hiccups, chases her tail, watches butterflies, knocks a mug or succulent off the edge, brings you gifts.
-- **Moods and moves:** tilts her head when curious, hops, dances when your music plays, dozes off, sniffs around, plays peek-a-boo, acts shy, gets sad when ignored, startles, waves hello.
-- **Bread loaf:** sometimes she simply becomes bread.
-- **Food and drink:** she eats from her bowl when she's hungry and drinks water.
-- **Exploring:** trots along the floor, climbs up onto windows, takes her ball out and plays with it, pounces on specks.
-
-**Cartoon style:**
-- bold ink lines and flat colours;
-- squash & stretch, anticipation and landing dust;
-- speed lines when she runs;
-- surprise marks, swish arcs and an anger vein.
-
-**Faces:**
-- happy ^^ with an open grin;
-- unimpressed half-lids with a frown;
-- worried eyebrows when pleading;
-- raised brows when surprised;
-- heart eyes;
-- plus sleepy, angry and shy.
-
-### The break cycle
-1. **Last 10 minutes before a break:** small hints ("stretch check.", "water now.").
-2. **Break due:** pleading eyes, meows, a notification, and peeking over the bottom edge of the screen.
-3. **+3 minutes:** she paws at your window's title bar and wanders across the screen.
-4. **+8 minutes:** the **break hex**. The screen dims and she teleports through rifts in each corner; click her to lift it. Ignore that and she tears a cosy rainy portal open, then briefly drags your cursor (move the mouse and she lets go).
-5. **Pet, feed or play with her** to start a 5-minute break. Being away from the keyboard counts as a break too.
-
-## Talking to Poko
-
-Press **Ctrl+Alt+Space** (Ctrl+Option+Space on macOS), click *talk* on her toy belt, or run
-`poko tell ...` in a terminal, then type in plain English:
-
-| Say | She |
-|---|---|
-| `go to the left` · `go right` · `middle` · `go home` | walks over there |
-| `go up` · `climb a window` · `come down` | climbs up onto a window / jumps down |
-| `come here` (or Ctrl+Alt+H) · `follow me` · `stay` | comes to your cursor / follows it / stays put |
-| `remind me to stretch in 20 min` · `call mom at 15:30` | reminds you with a chime and a notification |
-| `remember the wifi password is on the fridge` | remembers it |
-| `where is the wifi password?` · `what do you remember?` · `forget wifi` | looks it up / lists notes / forgets |
-| `laser` · `play ball` · `zoomies` · `nap` · `dance` · `roll over` | does it |
-| `feed` · `treat` · `water` · `wear the crown` · `take it off` · `be a dog` | does that too |
-| `be chill` · `be hyper` · `focus` · `break` · `quiet` · `timer 10 min` | changes how she behaves |
-
-## Clipboard helper and memory
-
-When you copy something she can help with, she pops up a bubble with a button:
-- a link full of trackers → **Clean it** (the clean link goes back on your clipboard);
-- messy JSON → **Prettify**;
-- a JWT or Base64 → **Decode**;
-- timestamps and cron lines are explained right away;
-- colours tint her fur for a moment.
-
-Copy history lives in the panel (**Ctrl+Alt+V**) and in RAM only: it's never written to disk.
-Copies marked as passwords by password managers are ignored. **Ctrl+Alt+R** remembers what
-you just copied. Notes and reminders are kept in `~/.config/poko/memory.txt`, one per line.
-
-She also notices what you're doing: she watches videos with you, cheers you on on Stack
-Overflow, and after 25 minutes of doom-scrolling suggests a break.
-
-## Sounds
-
-Real recorded meows, purrs, barks and toy sounds (generated once with ElevenLabs and
-bundled as 16 kHz µ-law clips, about 0.5 MB in total). Each event picks one of a few
-variants, the dog has its own set, and they're played through the system's own player.
-
-## Control panel
-
-Open it from the toy belt, from **Poko** in your app launcher, or with `poko panel`. It's
-for settings and real tools, not for playing. It's a macOS-style window in Inter Display
-(San Francisco on macOS):
-- **Home:** break countdown, how she feels, activity level, roaming and the clipboard helper.
-- **Clipboard:** recent copies, one click to copy again.
-- **Memory:** your notes and upcoming reminders.
-- **Wellness:** Pomodoro focus, breathing, stretch routine, eye gym, water and focus noise.
-- **Tools:** see below.
-- **Appearance:** cat or dog, cartoon or soft style, coat, size and outfits (outfits unlock as your bond grows).
-- **Settings:** sounds, notifications, reminders, the break hex, and break timing.
-- **Shortcuts:** every gesture and hotkey.
-
-## Tools
-
-- **Clipboard magic:** cleans URLs; decodes epoch / ISO / cron / JWT / Base64; formats JSON; previews colours live on her fur.
-- **Copy text from screen:** OCR.
-- **Save a thought:** a "where was I?" orb.
-- **Notes:** a markdown scratchpad in `~/PokoVault`.
-- **Stash copied file:** moves it to `~/PokoVault/YYYY-MM/` with a clean name.
-- **Tidy screenshots.**
-- **Tidy windows:** X11.
+Give Claude Code (or Claude Desktop, Cursor…) her powers: seeing the screen, files, commands, notes,
+reminders, notifications, pet actions.
 
 ```sh
-poko watch -- cargo build --release   # she naps, then backflips (or hisses) when it's done
-poko watch --port 3000                # tells you when a dev server is up
-poko say "deploy finished"
-poko tell remind me to push the branch in 30 min
-poko do laser                         # trigger anything; bind these to keyboard shortcuts
-poko panel
+claude mcp add poko -- ~/.local/bin/poko mcp
+poko mcp install    # prints the exact line for Claude Code and the JSON for Claude Desktop / Cursor
 ```
 
-Global hotkeys are Ctrl+Alt (Ctrl+Option on macOS) plus: Space (tell Poko), H (come here),
-L (laser), V (clipboard history), R (remember the clipboard), P (clipboard magic), S (OCR),
-B (thought), N (notes), F (focus), M (noise) and T (tile windows). On Wayland they work while
-an XWayland window has focus. Otherwise, bind `poko tell ...` / `poko do <action>` in your
-desktop's keyboard settings.
+Anything risky still needs your OK: the server asks the running Poko, who shows her Allow / Deny
+card and waits for you.
 
-**Hardware empathy:**
-- she sweats when the CPU is hot;
-- she turns into a ghost on low battery;
-- she flags a runaway process and offers to pounce on it;
-- frantic Backspace-mashing gets a calming rain cloud. Only key *timing* is read, never which keys you pressed.
+## Light on purpose
 
-## Config
+| | |
+|---|---|
+| **5 MB** | one binary |
+| **< 1%** | of one CPU core while she roams (about 3% mid laser chase) |
+| **~50 MB** | of memory |
+| **0** | accounts, telemetry or ads |
 
-`~/.config/poko/config.txt` (macOS: `~/Library/Application Support/Poko/`) documents
-every setting. Most of them can also be changed in the control panel.
+No Electron, no browser engine, no GUI toolkit, no GPU context. She draws every frame herself and
+caches it, so looping animations cost almost nothing to redraw.
+
+## Privacy
+
+- No telemetry, no account, nothing phones home.
+- Clipboard history stays in RAM. Password-manager copies are ignored.
+- Keystroke *timing* only (for the Backspace rain cloud), never which keys.
+- Your chat with her is kept on your computer only (`chat.json` in her config folder, owner-only),
+  so it survives restarts. `/new` in the chat clears it.
+- With a brain on, she talks only to the provider you chose, only when you ask. Screenshots and
+  clipboard are sent only with your consent.
+
+## Settings
+
+Open them from her toy belt, from **Poko** in your app launcher, or with `poko panel`: a macOS-style
+window with Home, Clipboard, Memory, Wellness, Tools, Appearance, AI, Settings and Shortcuts.
+Everything is also in `~/.config/poko/config.txt` (macOS: `~/Library/Application Support/Poko/`),
+which documents every option; AI settings live next to it in `ai.txt`.
+
+**Activity level:** *Chill* (mostly lounging), *Normal*, *Playful* (default) or *Hyper*.
+
+**Hotkeys:** Ctrl+Alt (Ctrl+Option on macOS) plus **Space** (talk), **H** (come here), **L** (laser),
+**V** (clipboard history), **R** (remember the clipboard), **P** (clipboard magic), **S** (OCR),
+**B** (thought), **N** (notes), **F** (focus), **M** (noise), **T** (tile windows). On Wayland they
+work while an XWayland window has focus; otherwise bind `poko tell …` / `poko do <action>` /
+`poko chat` in your desktop's keyboard settings.
 
 ## How it works
 
-- **`cat.rs`:** Poko is a 2D rig of ellipses, capsules, polygons and bezier tubes, rasterised at real screen resolution with ink outlines, flat fills, tabby stripes and hand-made faces. Every distinct frame is cached, so looping animations cost almost nothing to redraw.
-- **`brain.rs`:** her moods, needs, behaviours, break cycle and games.
-- **`world.rs`:** the screen as a world: platforms from window tops, gravity, jumps, climbing, riding windows, the laser, the ball and the toy belt.
-- **`talk.rs`:** the "Tell Poko…" bar and what she understands, the clipboard helper, notes and reminders.
-- **`panel.rs` / `ui.rs`:** the control panel and a small anti-aliased UI kit.
-- **`linux.rs` / `mac.rs`:**
-  - Linux: raw X11 with an X SHAPE mask for click-through, and only changed pixels uploaded;
-  - macOS: Cocoa windows.
-- **`text.rs`:** Inter Display (bundled, OFL) via `fontdue`.
-- **`utils.rs`, `telemetry.rs`, `sound.rs`:** tools, `/proc` readers, bundled sound clips (with synthesised fallbacks).
+| File | What's in it |
+|---|---|
+| `cat.rs` | the rig: ellipses, capsules, polygons and bezier tubes rasterised at real screen resolution with ink outlines, flat fills, tabby stripes and hand-made faces. Every distinct frame is cached. |
+| `brain.rs`, `plan.rs` | moods, needs, behaviours, the break cycle, games, and the planner that keeps them coherent |
+| `world.rs` | the screen as a world: platforms from window tops, gravity, jumps, climbing, riding windows, toys |
+| `talk.rs` | the talk bar and what she understands, the clipboard helper, notes and reminders |
+| `agent/` | the optional brain: providers, tools ("hands"), confirmations, undo, token usage |
+| `mcp.rs`, `watch.rs`, `slash.rs` | the MCP server, watches & schedules, chat slash commands |
+| `panel.rs`, `ui.rs`, `menu.rs` | settings, the right-click menu and a small anti-aliased UI kit |
+| `linux.rs`, `mac.rs` | raw X11 with an X SHAPE mask for click-through (only changed pixels uploaded); Cocoa windows on macOS |
+| `text.rs`, `sound.rs` | Inter Display via `fontdue` (bundled, OFL); real recorded meows, purrs and barks (~0.5 MB, µ-law) |
 
-`cargo test` runs simulated multi-hour sessions that click every button for both pets.
+## Contributing
+
+Issues and pull requests are welcome, from bug reports to new poses, games and outfits.
+
+```sh
+cargo run --release -- --test   # breaks every ~minute, to try things out
+cargo test                      # includes simulated multi-hour sessions that click every button, for both pets
+cargo clippy
+```
+
+`poko --sheet poses.png` renders every pose to a sprite sheet, handy when you change the rig.
+
+## Support Poko
+
+Poko is free and always will be. If she got you out of your chair today, you can
+[buy her a treat on PayPal](https://paypal.me/povsiddhesh/2.99USD) and tell us the trick she should
+learn next, or just ⭐ the repo.
+
+## License
+
+[MIT](LICENSE). Fonts are under the SIL Open Font License.

@@ -89,7 +89,10 @@ impl Brain {
                 self.agent_reset();
                 self.chat_push(true, "new chat ✨", true);
             }
-            "clear" => self.powers.chat.clear(),
+            "clear" => {
+                self.powers.chat.clear();
+                self.powers.save_chat();
+            }
             "stop" => {
                 if self.agent_busy() {
                     self.agent_stop();

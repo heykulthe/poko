@@ -216,6 +216,18 @@ pub fn forget_session() {
     *CHAT_SESSION.lock().unwrap() = None;
 }
 
+/// The chat's CLI session, for saving across restarts: (cli name, session id).
+pub fn session() -> Option<(String, String)> {
+    CHAT_SESSION.lock().unwrap().as_ref().map(|(k, s)| (k.bin().to_string(), s.clone()))
+}
+
+pub fn restore_session(bin: &str, sid: &str) {
+    let kind = [Kind::Claude, Kind::Codex, Kind::Gemini].into_iter().find(|k| k.bin() == bin);
+    if let Some(k) = kind {
+        *CHAT_SESSION.lock().unwrap() = Some((k, sid.to_string()));
+    }
+}
+
 impl CliProvider {
     pub fn new(kind: Kind) -> CliProvider {
         let s = CHAT_SESSION.lock().unwrap().as_ref().filter(|(k, _)| *k == kind).map(|(_, s)| s.clone());

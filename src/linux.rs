@@ -17,9 +17,6 @@ use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
-/// The tallest the chat window gets, in pixels (window-manager size hint).
-const BAR_MAX_PX: u32 = 4096;
-
 pub struct Window {
     conn: RustConnection,
     win: u32,
@@ -326,7 +323,7 @@ impl Window {
                         out.push(Ev::BarDown { x: e.event_x as i32, y: e.event_y as i32 });
                     }
                 }
-                Event::Expose(e) if Some(e.window) == self.bar => self.bar_prev32.clear(),
+                Event::Expose(e) if Some(e.window) == self.bar => self.bar_prev32.fill(u32::MAX),
                 Event::ButtonPress(e) if sprite(e.event) && e.detail == 1 => out.push(Ev::ToyDown { rx: e.root_x as i32, ry: e.root_y as i32 }),
                 Event::MotionNotify(e) if sprite(e.event) => out.push(Ev::ToyMotion { rx: e.root_x as i32, ry: e.root_y as i32 }),
                 Event::ButtonRelease(e) if sprite(e.event) && e.detail == 1 => out.push(Ev::ToyUp),
@@ -868,8 +865,8 @@ impl Window {
         );
         let utf8 = self.atom("UTF8_STRING");
         let net_name = self.atom("_NET_WM_NAME");
-        let _ = self.conn.change_property8(PropMode::REPLACE, id, AtomEnum::WM_NAME, AtomEnum::STRING, b"Poko Control");
-        let _ = self.conn.change_property8(PropMode::REPLACE, id, net_name, utf8, "Poko Control".as_bytes());
+        let _ = self.conn.change_property8(PropMode::REPLACE, id, AtomEnum::WM_NAME, AtomEnum::STRING, b"Poko Settings");
+        let _ = self.conn.change_property8(PropMode::REPLACE, id, net_name, utf8, "Poko Settings".as_bytes());
         let _ = self.conn.change_property8(PropMode::REPLACE, id, AtomEnum::WM_CLASS, AtomEnum::STRING, b"poko\0Poko\0");
         self.put_icon(id);
         let protocols = self.atom("WM_PROTOCOLS");
@@ -883,10 +880,36 @@ impl Window {
         hints[7] = pw as u32;
         hints[8] = ph as u32;
         let _ = self.conn.change_property32(PropMode::REPLACE, id, AtomEnum::WM_NORMAL_HINTS, AtomEnum::WM_SIZE_HINTS, &hints);
+        // a Mac-style window: no WM frame (we draw the traffic lights), rounded corners
+        let motif = self.atom("_MOTIF_WM_HINTS");
+        let _ = self.conn.change_property32(PropMode::REPLACE, id, motif, motif, &[2, 0, 0, 0, 0]);
+        let s = self.panel_scale();
+        self.round_rect(id, pw as usize, ph as usize, (11.0 * s) as i32);
         let _ = self.conn.map_window(id);
         let _ = self.conn.flush();
         self.panel = Some(id);
         self.panel_prev32.clear();
+    }
+
+    /// The panel's yellow button.
+    pub fn minimize_panel(&mut self) {
+        let Some(id) = self.panel else { return };
+        let a = self.atom("WM_CHANGE_STATE");
+        let ev = ClientMessageEvent::new(32, id, a, [3u32, 0, 0, 0, 0]); // IconicState
+        let _ = self.conn.send_event(false, self.root, EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY, ev);
+        let _ = self.conn.flush();
+    }
+
+    /// Dragging our title bar: hand the move to the window manager.
+    pub fn drag_panel(&mut self) {
+        let Some(id) = self.panel else { return };
+        let Ok(Ok(p)) = self.conn.query_pointer(self.root).map(|c| c.reply()) else { return };
+        let _ = self.conn.ungrab_pointer(x11rb::CURRENT_TIME);
+        let a = self.atom("_NET_WM_MOVERESIZE");
+        // x, y, direction 8 = move, button 1, source 1 = normal app
+        let ev = ClientMessageEvent::new(32, id, a, [p.root_x as u32, p.root_y as u32, 8, 1, 1]);
+        let _ = self.conn.send_event(false, self.root, EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY, ev);
+        let _ = self.conn.flush();
     }
 
     pub fn close_panel(&mut self) {
@@ -1351,10 +1374,14 @@ impl Window {
         self.panel_scale()
     }
 
-    pub fn open_bar(&mut self, w: usize, h: usize, s: f32) {
+    /// The chat window: made `max_h` tall once and clipped (SHAPE) to the
+    /// height it needs, so growing never asks the window manager to resize
+    /// (that round trip each frame was the stutter). `h` = first height.
+    pub fn open_bar(&mut self, w: usize, h0: usize, max_h: usize, s: f32) {
         if self.bar.is_some() {
             return;
         }
+        let h = max_h;
         let Ok(id) = self.conn.generate_id() else { return };
         let wa = self.work_area();
         let x = wa.0 + (wa.2 - w as i32) / 2;
@@ -1401,7 +1428,7 @@ impl Window {
         hints[5] = w as u32;
         hints[6] = h as u32;
         hints[7] = w as u32;
-        hints[8] = BAR_MAX_PX;
+        hints[8] = h as u32;
         let _ = self.conn.change_property32(PropMode::REPLACE, id, AtomEnum::WM_NORMAL_HINTS, AtomEnum::WM_SIZE_HINTS, &hints);
         let _ = self.conn.change_property32(PropMode::REPLACE, id, AtomEnum::WM_HINTS, AtomEnum::WM_HINTS, &[1, 1, 0, 0, 0, 0, 0, 0, 0]);
         let _ = self.conn.map_window(id);
@@ -1409,7 +1436,8 @@ impl Window {
         self.activate(id);
         let _ = self.conn.flush();
         self.bar = Some(id);
-        self.bar_size = (w, h);
+        self.bar_size = (w, 0);
+        self.set_bar_height(w, h0, s);
         self.bar_grabbed = false;
         self.bar_tries = 0;
         self.bar_opened = Instant::now();
@@ -1427,10 +1455,13 @@ impl Window {
     }
 
     fn round_corners(&mut self, id: u32, w: usize, h: usize, s: f32) {
+        self.round_rect(id, w, h, (18.0 * s) as i32);
+    }
+
+    fn round_rect(&mut self, id: u32, w: usize, h: usize, r: i32) {
         if !self.has_shape {
             return;
         }
-        let r = (18.0 * s) as i32;
         let rects: Vec<Rectangle> = (0..h as i32)
             .map(|yy| {
                 let (x0, wd) = crate::menu::corner_inset(w as i32, h as i32, r, yy);
@@ -1440,17 +1471,14 @@ impl Window {
         let _ = self.conn.shape_rectangles(shape::SO::SET, shape::SK::BOUNDING, ClipOrdering::YX_BANDED, id, 0, 0, &rects);
     }
 
-    /// The chat grew or shrank: same top edge, new height.
-    /// (The WM's size limits allow it to grow up to BAR_MAX_PX.)
-    pub fn resize_bar(&mut self, w: usize, h: usize, s: f32) {
+    /// The chat grew or shrank: only its shape changes (same top edge).
+    pub fn set_bar_height(&mut self, w: usize, h: usize, s: f32) {
         let Some(id) = self.bar else { return };
         if self.bar_size == (w, h) {
             return;
         }
         self.bar_size = (w, h);
-        let _ = self.conn.configure_window(id, &ConfigureWindowAux::new().width(w as u32).height(h as u32));
         self.round_corners(id, w, h, s);
-        self.bar_prev32.clear();
         let _ = self.conn.flush();
     }
 
@@ -1471,28 +1499,40 @@ impl Window {
         let _ = self.conn.flush();
     }
 
-    pub fn present_bar(&mut self, ui: &crate::ui::Ui) {
+    /// Upload the rows (of the top `h`) that changed since the last frame.
+    pub fn present_bar(&mut self, ui: &crate::ui::Ui, h: usize) {
         let Some(id) = self.bar else { return };
         if !self.bar_grabbed {
             self.grab_bar_keyboard();
         }
-        if self.bar_prev32 == ui.px {
-            return;
+        let (w, h) = (ui.w, h.min(ui.h));
+        if self.bar_prev32.len() != ui.px.len() {
+            self.bar_prev32 = vec![u32::MAX; ui.px.len()];
         }
-        let max_rows = ((self.max_req.saturating_sub(64)) / (ui.w * 4)).max(1);
-        let mut y0 = 0;
-        while y0 < ui.h {
-            let y1 = (y0 + max_rows).min(ui.h);
+        let max_rows = ((self.max_req.saturating_sub(64)) / (w * 4)).max(1);
+        let mut y = 0;
+        let mut sent = false;
+        while y < h {
+            let same = |y: usize| self.bar_prev32[y * w..(y + 1) * w] == ui.px[y * w..(y + 1) * w];
+            if same(y) {
+                y += 1;
+                continue;
+            }
+            let y0 = y;
+            while y < h && !same(y) && y - y0 < max_rows {
+                y += 1;
+            }
             self.buf.clear();
-            for &v in &ui.px[y0 * ui.w..y1 * ui.w] {
+            for &v in &ui.px[y0 * w..y * w] {
                 self.buf.extend_from_slice(&[v as u8, (v >> 8) as u8, (v >> 16) as u8, 0]);
             }
-            let _ = self.conn.put_image(ImageFormat::Z_PIXMAP, id, self.gc, ui.w as u16, (y1 - y0) as u16, 0, y0 as i16, 0, self.depth, &self.buf);
-            y0 = y1;
+            let _ = self.conn.put_image(ImageFormat::Z_PIXMAP, id, self.gc, w as u16, (y - y0) as u16, 0, y0 as i16, 0, self.depth, &self.buf);
+            self.bar_prev32[y0 * w..y * w].copy_from_slice(&ui.px[y0 * w..y * w]);
+            sent = true;
         }
-        self.bar_prev32.clear();
-        self.bar_prev32.extend_from_slice(&ui.px);
-        let _ = self.conn.flush();
+        if sent {
+            let _ = self.conn.flush();
+        }
     }
 
     /// The compositor never let us have the keyboard (some Wayland desktops).
@@ -1506,6 +1546,7 @@ impl Window {
             let _ = self.conn.flush();
         }
         self.bar_prev32 = Vec::new();
+        self.bar_size = (0, 0);
     }
 
     /// Keycode + modifiers -> a key for the bar (US-style keymap lookup).

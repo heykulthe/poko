@@ -33,7 +33,7 @@ mod wardrobe;
 mod slash;
 #[path = "watch.rs"]
 mod watch;
-pub use talk::{Key, BAR_H};
+pub use talk::{Key, BAR_H, BAR_MAX};
 use talk::{Bar, BubbleAct};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -5285,6 +5285,8 @@ THANK YOU ♥".into(), 3.0));
     pub fn save(&mut self, now: f64) {
         self.st.last_seen = now;
         self.st.save();
+        self.st.save_memory();
+        self.powers.save_chat();
     }
 
     /// For the --sheet preview.

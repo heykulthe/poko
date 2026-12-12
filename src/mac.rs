@@ -320,13 +320,6 @@ fn redraw(view: &NSImageView) {
     v.setNeedsDisplay(true);
 }
 
-/// UI pixels (0xRRGGBB) -> opaque RGBA.
-fn fill_ui(ui: &crate::ui::Ui, out: &mut [u8]) {
-    for (o, &v) in out.chunks_exact_mut(4).zip(&ui.px) {
-        o.copy_from_slice(&[(v >> 16) as u8, (v >> 8) as u8, v as u8, 255]);
-    }
-}
-
 struct Sprite {
     win: Retained<NSWindow>,
     view: Retained<NSImageView>,
@@ -362,6 +355,8 @@ pub struct Window {
     sprites: [Option<Sprite>; 2],
     bar: Option<(Retained<NSWindow>, Retained<NSImageView>, f64, Instant)>,
     bar_prev32: Vec<u32>,
+    /// the control panel's pixels per point (set when it opens)
+    panel_px_per_pt: f64,
     clip_count: isize,
     clip_checked: Instant,
 }
@@ -553,6 +548,7 @@ impl Window {
             sprites: [None, None],
             bar: None,
             bar_prev32: Vec::new(),
+            panel_px_per_pt: 2.0,
             clip_count: NSPasteboard::generalPasteboard().changeCount(),
             clip_checked: Instant::now(),
         })
@@ -596,7 +592,8 @@ impl Window {
                 if ev_win == Some(Retained::as_ptr(b)) && ty == NSEventType::LeftMouseDown {
                     let loc = ev.locationInWindow();
                     let ph = b.contentView().map(|v| v.frame().size.height).unwrap_or(0.0);
-                    let sc = b.backingScaleFactor();
+                    // the same ratio the chat was drawn with (see panel_px_per_pt)
+                    let sc = self.panel_scale() as f64;
                     out.push(Ev::BarDown { x: (loc.x * sc) as i32, y: ((ph - loc.y) * sc) as i32 });
                 }
             }
@@ -618,8 +615,12 @@ impl Window {
             if let Some((p, _, ph)) = &self.panel {
                 let on_panel = ev.window(self.mtm).map(|w| Retained::as_ptr(&w) == Retained::as_ptr(p)).unwrap_or(false);
                 if on_panel {
+                    // points → pixels: the shared code divides by the panel's
+                    // backing scale (it used to get points, so every click and
+                    // hover landed at half the distance on Retina)
                     let loc = ev.locationInWindow();
-                    let (x, y) = (loc.x as i32, (*ph - loc.y) as i32);
+                    let sc = self.panel_px_per_pt;
+                    let (x, y) = ((loc.x * sc) as i32, ((*ph - loc.y) * sc) as i32);
                     if ty == NSEventType::LeftMouseDown {
                         out.push(Ev::PanelDown { x, y });
                     } else if ty == NSEventType::MouseMoved || ty == NSEventType::LeftMouseDragged {
@@ -772,7 +773,7 @@ impl Window {
         self.panel_scale()
     }
 
-    pub fn open_bar(&mut self, w: usize, h: usize, s: f32) {
+    pub fn open_bar(&mut self, w: usize, h: usize, _max_h: usize, s: f32) {
         if self.bar.is_some() {
             return;
         }
@@ -816,8 +817,11 @@ impl Window {
     }
 
     /// The chat grew or shrank: same top edge, new height.
-    pub fn resize_bar(&mut self, w: usize, h: usize, s: f32) {
+    pub fn set_bar_height(&mut self, w: usize, h: usize, s: f32) {
         let Some((b, view, ph, _)) = &mut self.bar else { return };
+        if (*ph * s as f64).round() as usize == h {
+            return;
+        }
         let (pw, nh) = (w as f64 / s as f64, h as f64 / s as f64);
         let f = b.frame();
         let top = f.origin.y + f.size.height;
@@ -829,18 +833,23 @@ impl Window {
         self.bar_prev32.clear();
     }
 
-    pub fn present_bar(&mut self, ui: &crate::ui::Ui) {
-        if self.bar_prev32 == ui.px {
+    /// Show the top `h` rows of `ui` (the window is exactly that tall).
+    pub fn present_bar(&mut self, ui: &crate::ui::Ui, h: usize) {
+        let h = h.min(ui.h).max(1);
+        let n = ui.w * h;
+        if self.bar_prev32.len() == n && self.bar_prev32[..] == ui.px[..n] {
             return;
         }
         let Some((_, view, ph, _)) = &self.bar else { return };
-        let pt_w = *ph * ui.w as f64 / ui.h as f64;
-        if let Some(sf) = surface(&mut self.bar_surf, view, ui.w, ui.h, pt_w, *ph) {
-            fill_ui(ui, sf.pixels());
-            redraw(&view);
+        let pt_w = *ph * ui.w as f64 / h as f64;
+        if let Some(sf) = surface(&mut self.bar_surf, view, ui.w, h, pt_w, *ph) {
+            for (o, &v) in sf.pixels().chunks_exact_mut(4).zip(&ui.px[..n]) {
+                o.copy_from_slice(&[(v >> 16) as u8, (v >> 8) as u8, v as u8, 255]);
+            }
+            redraw(view);
         }
         self.bar_prev32.clear();
-        self.bar_prev32.extend_from_slice(&ui.px);
+        self.bar_prev32.extend_from_slice(&ui.px[..n]);
     }
 
     pub fn bar_failed(&self) -> bool {
@@ -965,6 +974,9 @@ impl Window {
             return;
         }
         let s = self.panel_scale() as f64;
+        // mouse positions are converted with this exact ratio, so clicks always
+        // match the pixels it was drawn with (any screen, any scale)
+        self.panel_px_per_pt = s;
         let (pw, ph) = (w as f64 / s, h as f64 / s);
         let vf = NSScreen::mainScreen(self.mtm).map(|s| s.visibleFrame());
         let origin = vf
@@ -975,7 +987,7 @@ impl Window {
             NSWindow::initWithContentRect_styleMask_backing_defer(
                 NSWindow::alloc(self.mtm),
                 rect,
-                NSWindowStyleMask::Titled | NSWindowStyleMask::Closable | NSWindowStyleMask::Miniaturizable,
+                NSWindowStyleMask::Titled | NSWindowStyleMask::Closable | NSWindowStyleMask::Miniaturizable | NSWindowStyleMask::FullSizeContentView,
                 NSBackingStoreType::Buffered,
                 false,
             )
@@ -983,7 +995,10 @@ impl Window {
         unsafe {
             p.setReleasedWhenClosed(false);
         }
-        p.setTitle(&objc2_foundation::NSString::from_str("Poko Control"));
+        p.setTitle(&objc2_foundation::NSString::from_str("Poko Settings"));
+        // System Settings look: the sidebar runs up under the traffic lights
+        p.setTitlebarAppearsTransparent(true);
+        p.setTitleVisibility(NSWindowTitleVisibility::Hidden);
         let view = NSImageView::initWithFrame(NSImageView::alloc(self.mtm), NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(pw, ph)));
         view.setImageScaling(NSImageScaling::ScaleAxesIndependently);
         p.setContentView(Some(&view));
@@ -1004,18 +1019,47 @@ impl Window {
         self.panel_prev32 = Vec::new();
     }
 
+    /// The real title bar does these on macOS.
+    pub fn minimize_panel(&mut self) {}
+    pub fn drag_panel(&mut self) {}
+
     pub fn present_panel(&mut self, ui: &crate::ui::Ui) {
-        if self.panel_prev32 == ui.px {
-            return;
-        }
         let Some((_, view, ph)) = &self.panel else { return };
+        let w = ui.w;
+        // only the rows that changed (a hover touches a few dozen of ~1000):
+        // copying and redrawing the whole Retina bitmap per hover was the lag
+        let fresh = self.panel_prev32.len() != ui.px.len() || self.panel_surf.as_ref().map(|s| s.pw != ui.w || s.ph != ui.h).unwrap_or(true);
+        let (r0, r1) = if fresh {
+            (0, ui.h)
+        } else {
+            let same = |y: usize| self.panel_prev32[y * w..(y + 1) * w] == ui.px[y * w..(y + 1) * w];
+            let Some(a) = (0..ui.h).find(|&y| !same(y)) else { return };
+            let b = (a..ui.h).rev().find(|&y| !same(y)).unwrap_or(a) + 1;
+            (a, b)
+        };
         let pt_w = *ph * ui.w as f64 / ui.h as f64;
-        if let Some(sf) = surface(&mut self.panel_surf, view, ui.w, ui.h, pt_w, *ph) {
-            fill_ui(ui, sf.pixels());
-            redraw(&view);
+        let ph_pt = *ph;
+        if let Some(sf) = surface(&mut self.panel_surf, view, ui.w, ui.h, pt_w, ph_pt) {
+            let out = &mut sf.pixels()[r0 * w * 4..r1 * w * 4];
+            for (o, &v) in out.chunks_exact_mut(4).zip(&ui.px[r0 * w..r1 * w]) {
+                o.copy_from_slice(&[(v >> 16) as u8, (v >> 8) as u8, v as u8, 255]);
+            }
+            let v: &objc2_app_kit::NSView = view;
+            if fresh {
+                v.setNeedsDisplay(true);
+            } else {
+                // view coordinates: points, origin at the bottom
+                let k = ph_pt / ui.h as f64;
+                let rect = NSRect::new(NSPoint::new(0.0, (ui.h - r1) as f64 * k - 1.0), NSSize::new(pt_w, (r1 - r0) as f64 * k + 2.0));
+                v.setNeedsDisplayInRect(rect);
+            }
         }
-        self.panel_prev32.clear();
-        self.panel_prev32.extend_from_slice(&ui.px);
+        if fresh {
+            self.panel_prev32.clear();
+            self.panel_prev32.extend_from_slice(&ui.px);
+        } else {
+            self.panel_prev32[r0 * w..r1 * w].copy_from_slice(&ui.px[r0 * w..r1 * w]);
+        }
     }
 
     /// The frontmost window of another app: rect + "title - app" (title needs screen-recording permission).

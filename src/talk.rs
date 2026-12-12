@@ -12,6 +12,9 @@ use crate::ui::{icon, Ui};
 pub const BAR_W: usize = 640;
 pub const BAR_H: usize = 64;
 const BAR_MAX_H: f32 = 500.0;
+/// The tallest the chat gets (logical px): its window is made this tall once
+/// and clipped to the current height, so growing never resizes a window.
+pub const BAR_MAX: usize = BAR_MAX_H as usize;
 const BUBBLE_TEXT_W: f32 = 400.0;
 
 pub struct Bar {
@@ -28,7 +31,12 @@ pub struct Bar {
     /// where the suggestion highlight is drawn (it glides to the selected row)
     pub sel_y: std::cell::Cell<f32>,
     pub last_draw: std::cell::Cell<f64>,
+    /// the last layout and what it was made from (text wrapping is costly;
+    /// size, highlight and drawing all ask for it every frame)
+    layout: std::cell::RefCell<Option<(u64, Layout)>>,
 }
+
+type Layout = (f32, std::rc::Rc<Vec<(BarItem, f32, Vec<String>)>>);
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum BarHit {
@@ -42,6 +50,7 @@ pub enum BarHit {
 }
 
 /// What the chat window lists under the input.
+#[derive(Clone)]
 enum BarItem {
     Msg { poko: bool, text: String, note: bool, at: f64 },
     Typing(String),
@@ -101,7 +110,7 @@ impl Brain {
 
     pub(super) fn open_bar(&mut self, now: f64) {
         if self.bar.is_none() {
-            self.bar = Some(Bar { text: String::new(), reply: None, hist: None, opened: now, last: now, sel: None, hits: Default::default(), sel_y: std::cell::Cell::new(-1.0), last_draw: std::cell::Cell::new(now) });
+            self.bar = Some(Bar { text: String::new(), reply: None, hist: None, opened: now, last: now, sel: None, hits: Default::default(), sel_y: std::cell::Cell::new(-1.0), last_draw: std::cell::Cell::new(now), layout: Default::default() });
             self.belt = None;
             if self.mode == Mode::Idle && !self.busy() {
                 self.set_mode(Mode::Curious, 2.0);
@@ -173,8 +182,42 @@ impl Brain {
         v
     }
 
+    /// What the layout depends on.
+    fn bar_sig(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let p = &self.powers;
+        if let Some(bar) = &self.bar {
+            bar.text.hash(&mut h);
+        }
+        p.chat.len().hash(&mut h);
+        if let Some(m) = p.chat.back() {
+            (m.text.len(), m.at.to_bits(), m.note, m.poko).hash(&mut h);
+        }
+        p.confirm.as_ref().map(|c| c.0).hash(&mut h);
+        (self.agent_busy(), p.testing, p.live.len(), &p.status).hash(&mut h);
+        self.local(self.now).0.hash(&mut h);
+        h.finish()
+    }
+
     /// (height, items with their heights) of what fits, newest at the bottom.
-    fn bar_layout(&self) -> (f32, Vec<(BarItem, f32, Vec<String>)>) {
+    fn bar_layout(&self) -> Layout {
+        let sig = self.bar_sig();
+        if let Some(bar) = &self.bar {
+            if let Some((s, l)) = bar.layout.borrow().as_ref() {
+                if *s == sig {
+                    return l.clone();
+                }
+            }
+        }
+        let l = self.bar_layout_fresh();
+        if let Some(bar) = &self.bar {
+            *bar.layout.borrow_mut() = Some((sig, l.clone()));
+        }
+        l
+    }
+
+    fn bar_layout_fresh(&self) -> Layout {
         let probe = Ui::new(1, 1, 1.0);
         let mut out = Vec::new();
         let mut total = 0.0;
@@ -204,7 +247,7 @@ impl Brain {
             out.push((it, h, lines));
         }
         out.reverse();
-        (if out.is_empty() { 0.0 } else { total + 14.0 }, out)
+        (if out.is_empty() { 0.0 } else { total + 14.0 }, std::rc::Rc::new(out))
     }
 
     /// The window size (logical) for what's showing right now.
@@ -449,13 +492,21 @@ impl Brain {
     }
 
     /// Draw the chat window: input on top, iMessage-style bubbles below.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn bar_render(&self, ui: &mut Ui, now: f64) {
+        let h = ui.h as f32 / ui.s;
+        self.bar_render_h(ui, now, h);
+    }
+
+    /// Draw into the top `h` (logical) of `ui`: the window below is clipped away.
+    pub fn bar_render_h(&self, ui: &mut Ui, now: f64, h: f32) {
         let Some(bar) = &self.bar else { return };
         let dt = (now - bar.last_draw.get()).clamp(0.0, 0.1) as f32;
         bar.last_draw.set(now);
         let mut hits = bar.hits.borrow_mut();
         hits.clear();
-        let (w, h) = (ui.w as f32 / ui.s, ui.h as f32 / ui.s);
+        let w = ui.w as f32 / ui.s;
+        let h = h.min(ui.h as f32 / ui.s);
         const BG: u32 = 0xfbfbfd;
         const BLUE: u32 = 0x0a84ff;
         const GREY: u32 = 0xe9e9eb;
@@ -466,7 +517,9 @@ impl Brain {
         let pose = self.pose();
         let (wear, pack) = (pose.wear, pose.pack);
         ui.alpha = 1.0;
-        ui.px.fill(0x000000);
+        let rows = ((h * ui.s).ceil() as usize).min(ui.h);
+        let uw = ui.w;
+        ui.px[..rows * uw].fill(0x000000);
         ui.rrect(0.0, 0.0, w, h, 18.0, 0xc9c9cf);
         ui.rrect(1.0, 1.0, w - 2.0, h - 2.0, 17.0, BG);
         // input row (fades in as the window opens)

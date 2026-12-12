@@ -17,6 +17,8 @@ if [[ "${1:-}" == "--uninstall" ]]; then
     launchctl unload -w "$PLIST" 2>/dev/null || true
     rm -f "$PLIST"
   else
+    systemctl --user disable --now poko.service >/dev/null 2>&1 || true
+    rm -f "$HOME/.config/systemd/user/poko.service"
     rm -f "$DESKTOP" "$HOME/.local/share/applications/poko.desktop"
     rm -f "$HOME"/.local/share/icons/hicolor/*/apps/poko.png
   fi
@@ -48,7 +50,8 @@ if [[ "$OS" == "Darwin" ]]; then
   <key>Label</key><string>com.poko.cat</string>
   <key>ProgramArguments</key><array><string>$BIN</string></array>
   <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><false/>
+  <!-- come back after a crash, but stay gone when quit from her menu -->
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
   <key>ProcessType</key><string>Interactive</string>
 </dict></plist>
 PL
@@ -89,8 +92,40 @@ StartupWMClass=Poko
 Terminal=false
 Categories=Utility;
 DE
-  (nohup "$BIN" >/dev/null 2>&1 &)
-  echo "==> Poko will start when you log in, and is starting now"
+  UNIT="$HOME/.config/systemd/user/poko.service"
+  if command -v systemctl >/dev/null && systemctl --user show-environment >/dev/null 2>&1; then
+    # a user service: starts with the desktop session and comes back if she
+    # ever crashes (quitting from her menu is respected)
+    mkdir -p "$(dirname "$UNIT")"
+    cat > "$UNIT" <<UN
+[Unit]
+Description=Poko, a tiny desktop cat who makes you take breaks
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=$BIN
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target
+UN
+    systemctl --user daemon-reload
+    systemctl --user enable poko.service >/dev/null 2>&1 || true
+    if systemctl --user is-active --quiet graphical-session.target; then
+      # systemd starts her: drop the plain autostart entry so the two never race
+      rm -f "$DESKTOP"
+      systemctl --user restart poko.service
+    else
+      # no graphical-session.target here: the autostart entry starts her
+      systemctl --user disable poko.service >/dev/null 2>&1 || true
+      (nohup "$BIN" >/dev/null 2>&1 &)
+    fi
+  else
+    (nohup "$BIN" >/dev/null 2>&1 &)
+  fi
+  echo "==> Poko will start when you log in (and after a crash), and is starting now"
   command -v notify-send >/dev/null || echo "    tip: install libnotify (notify-send) for break notifications"
   command -v pw-play >/dev/null || command -v paplay >/dev/null || command -v aplay >/dev/null \
     || echo "    tip: no audio player found (pw-play/paplay/aplay), Poko will meow silently"

@@ -95,7 +95,7 @@ pub fn auto_scale(screen_h: i32) -> usize {
     ((screen_h as f32 / 480.0).round() as usize).clamp(2, 6)
 }
 
-const HELP: &str = "poko - a tiny pixel cat that makes you take breaks
+const HELP: &str = "poko - a tiny desktop cat who makes you take breaks
 
 USAGE: poko [--test] [--reset] [--coat grey|orange|black|arcane] [--sheet FILE.png]
        poko watch -- <command...>     run a command; Poko naps, then celebrates or hisses
@@ -385,6 +385,15 @@ fn menu_result(out: menu::MenuOut, popup: &mut Option<menu::Popup>, dirty: &mut 
     }
 }
 
+/// Set by SIGTERM / SIGHUP / SIGINT (logout, shutdown, `systemctl stop`, Ctrl+C):
+/// the loop ends normally so everything is saved.
+static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn on_signal(_: libc::c_int) {
+    STOP.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(code) = cli(&args) {
@@ -423,6 +432,13 @@ fn main() {
         }
     };
     let _ = listener.set_nonblocking(true);
+    #[cfg(unix)]
+    unsafe {
+        let h = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        libc::signal(libc::SIGTERM, h);
+        libc::signal(libc::SIGHUP, h);
+        libc::signal(libc::SIGINT, h);
+    }
 
     let mut cfg = store::Config::load();
     if !args.iter().any(|a| a == "--coat") {
@@ -477,7 +493,11 @@ fn main() {
     let mut dimmed = false;
     let mut panel_ui: Option<ui::Ui> = None;
     let mut panel_st = brain::PanelState::default();
+    // Linux draws its own macOS-style title bar; macOS has the real one
+    panel_st.chrome = cfg!(target_os = "linux");
     let mut panel_dirty = false;
+    // a hover-only change: just this logical rectangle needs redrawing
+    let mut panel_partial: Option<(f32, f32, f32, f32)> = None;
     let mut panel_check = false;
     let mut panel_sig = 0u64;
     // POKO_TRACE=1: log how long input takes to reach the screen
@@ -543,13 +563,34 @@ fn main() {
                     if brain.panel_click(&mut panel_st, x as f32 / ps, y as f32 / ps, now) {
                         panel_dirty = true;
                     }
+                    // our own title bar (Linux): close, minimize, drag
+                    match panel_st.chrome_req.take() {
+                        Some(0) => {
+                            panel_ui = None;
+                            win.close_panel();
+                        }
+                        Some(1) => win.minimize_panel(),
+                        Some(2) => win.drag_panel(),
+                        _ => {}
+                    }
                 }
                 Ev::PanelMotion { x, y } => {
                     let ps = panel_ui.as_ref().map(|u| u.s).unwrap_or(1.0);
                     let pos = (x as f32 / ps, y as f32 / ps);
-                    // a full panel redraw is ~5-17 ms: only when the hovered control changes
-                    if panel_st.target_at(pos) != panel_st.target_at(panel_st.hover) {
-                        panel_dirty = true;
+                    // only the control you left and the one you're on are redrawn
+                    let (old, new) = (panel_st.target_at(panel_st.hover), panel_st.target_at(pos));
+                    if old != new {
+                        for r in [old, new].into_iter().flatten().filter_map(|i| panel_st.target_rect(i)) {
+                            // a little extra for shadows and focus rings
+                            let r = (r.0 - 6.0, r.1 - 6.0, r.2 + 12.0, r.3 + 12.0);
+                            panel_partial = Some(match panel_partial {
+                                None => r,
+                                Some(p) => {
+                                    let (x0, y0) = (p.0.min(r.0), p.1.min(r.1));
+                                    (x0, y0, (p.0 + p.2).max(r.0 + r.2) - x0, (p.1 + p.3).max(r.1 + r.3) - y0)
+                                }
+                            });
+                        }
                     }
                     panel_st.hover = pos;
                 }
@@ -675,14 +716,42 @@ fn main() {
                 panel_dirty = pui.sig != panel_sig;
             }
             panel_check = false;
-            if panel_dirty {
-                panel_dirty = false;
+            if let (false, Some(r)) = (panel_dirty, panel_partial) {
+                let t0 = Instant::now();
+                pui.set_clip(Some(r));
+                brain.panel_render(pui, &mut panel_st, now);
+                pui.set_clip(None);
+                // keep the content signature current (else the 2 s check redraws everything)
                 pui.begin(true);
                 brain.panel_render(pui, &mut panel_st, now);
                 panel_sig = pui.sig;
                 pui.begin(false);
+                let t1 = Instant::now();
+                win.present_panel(pui);
+                if trace {
+                    eprintln!("trace: panel hover {:.2} ms render, {:.2} ms present", (t1 - t0).as_secs_f64() * 1e3, t1.elapsed().as_secs_f64() * 1e3);
+                }
+            }
+            panel_partial = None;
+            if panel_dirty {
+                panel_dirty = false;
+                let t0 = Instant::now();
+                pui.begin(true);
+                brain.panel_render(pui, &mut panel_st, now);
+                panel_sig = pui.sig;
+                pui.begin(false);
+                let td = Instant::now();
                 prof!(pf, 7, brain.panel_render(pui, &mut panel_st, now));
+                let t1 = Instant::now();
                 prof!(pf, 7, win.present_panel(pui));
+                if trace {
+                    eprintln!(
+                        "trace: panel dry {:.2} ms render {:.2} ms present {:.2} ms",
+                        (td - t0).as_secs_f64() * 1e3,
+                        (t1 - td).as_secs_f64() * 1e3,
+                        t1.elapsed().as_secs_f64() * 1e3
+                    );
+                }
             }
         }
         let fxs: Vec<Fx> = brain.fx.drain(..).collect();
@@ -746,6 +815,8 @@ fn main() {
                     shown = brain.win;
                     win.move_to(shown.0, shown.1);
                     s_live = n;
+                    // her drawing surface follows the new size (it used to keep the old one)
+                    cv = art::Canvas::new(art::W, art::H, n.max(1) as usize);
                     laser_cv = art::Canvas::new(9, 9, n.max(3) as usize);
                     ball_cv = art::Canvas::new(12, 12, n.max(3) as usize);
                     laser_t = u64::MAX;
@@ -843,31 +914,24 @@ fn main() {
         if brain.bar_open() {
             let (bw, bh) = brain.bar_size();
             if bar_ui.is_none() {
-                // it opens at the input row's height and grows to fit
+                // one buffer at the tallest size: it opens at the input row's
+                // height and grows/shrinks by clipping, never reallocating
                 let bs = win.bar_scale();
-                let u = ui::Ui::new(bw, brain::BAR_H, bs);
-                win.open_bar(u.w, u.h, bs);
+                let u = ui::Ui::new(bw, brain::BAR_MAX, bs);
+                win.open_bar(u.w, (brain::BAR_H as f32 * bs).round() as usize, u.h, bs);
                 bar_ui = Some(u);
                 bar_h = brain::BAR_H as f32;
                 bar_dirty = true;
             }
-            // ease the height toward what the conversation needs
-            let dt = last_bar_draw.elapsed().as_secs_f32().min(0.1);
-            let resizing = (bh as f32 - bar_h).abs() > 0.5;
+            // ease the height toward what the conversation needs (critically damped)
+            let dt = last_bar_draw.elapsed().as_secs_f32().min(0.05);
+            let resizing = (bh as f32 - bar_h).abs() > 0.25;
             if resizing {
-                bar_h += (bh as f32 - bar_h) * (1.0 - (-dt * 18.0).exp());
-                if (bh as f32 - bar_h).abs() < 1.0 {
+                bar_h += (bh as f32 - bar_h) * (1.0 - (-dt * 16.0).exp());
+                if (bh as f32 - bar_h).abs() < 0.5 {
                     bar_h = bh as f32;
                 }
-                let want = bar_h.round() as usize;
-                if let Some(u) = bar_ui.as_ref() {
-                    if (u.h as f32 / u.s).round() as usize != want {
-                        let nu = ui::Ui::new(bw, want, u.s);
-                        win.resize_bar(nu.w, nu.h, nu.s);
-                        bar_ui = Some(nu);
-                        bar_dirty = true;
-                    }
-                }
+                bar_dirty = true;
             }
             let fast = resizing || brain.bar_animating(now);
             let every = Duration::from_millis(if fast { 16 } else { 250 });
@@ -875,8 +939,10 @@ fn main() {
                 bar_dirty = false;
                 last_bar_draw = Instant::now();
                 if let Some(u) = bar_ui.as_mut() {
-                    brain.bar_render(u, now);
-                    win.present_bar(u);
+                    let hpx = ((bar_h * u.s).round() as usize).min(u.h);
+                    win.set_bar_height(u.w, hpx, u.s);
+                    brain.bar_render_h(u, now, hpx as f32 / u.s);
+                    win.present_bar(u, hpx);
                 }
             }
         } else if bar_ui.is_some() {
@@ -920,7 +986,7 @@ fn main() {
         if visible {
             win.hover_update(&cv);
         }
-        if quit {
+        if quit || STOP.load(std::sync::atomic::Ordering::Relaxed) {
             break;
         }
 

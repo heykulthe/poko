@@ -25,6 +25,8 @@ use world::{Air, Belt, Nav, Why};
 mod talk;
 #[path = "powers.rs"]
 pub(crate) mod powers;
+#[path = "plan.rs"]
+mod plan;
 pub use talk::{Key, BAR_H};
 use talk::{Bar, BubbleAct};
 
@@ -534,6 +536,8 @@ pub struct Brain {
     head_y: Cell<i32>,
     /// her agent brain (superpowers)
     powers: powers::Powers,
+    /// what she does next follows from what she just did
+    planner: plan::Planner,
 }
 
 impl Brain {
@@ -675,6 +679,7 @@ impl Brain {
             last_mode_snd: 0.0,
             head_y: Cell::new(GROUND - 44),
             powers: powers::Powers::new(crate::agent::config::AiConfig::load()),
+            planner: plan::Planner { woke_at: now, ..Default::default() },
         };
         art::set_dog(b.st.species == "dog");
         art::set_style(if b.st.style.is_empty() { &b.cfg.style } else { &b.st.style });
@@ -744,6 +749,10 @@ impl Brain {
     fn set_mode(&mut self, m: Mode, secs: f32) {
         if m != self.mode {
             self.mode_sound(m);
+        }
+        if self.mode == Mode::Sleep && m != Mode::Sleep {
+            // however she woke up, she won't nod off again right away
+            self.planner.woke_at = self.now;
         }
         self.mode = m;
         self.mt = 0;
@@ -1334,7 +1343,8 @@ THANK YOU ♥".into(), 3.0));
 
     /// Stage "subtle hint": the last 10 minutes before a break is due.
     fn hint(&mut self, now: f64) {
-        if self.focus_until.is_some() || !self.interruptible() || now < self.next_hint {
+        // subtle hints don't wake her (the real break nag does)
+        if self.focus_until.is_some() || !self.interruptible() || now < self.next_hint || self.mode == Mode::Sleep {
             return;
         }
         if self.next_break - now < 600.0 && self.next_break > now {
@@ -1348,7 +1358,9 @@ THANK YOU ♥".into(), 3.0));
     }
 
     fn wellness(&mut self, now: f64, month: u32, dom: u32, hour: u32) {
-        if !self.interruptible() {
+        // ambient events (greetings, night yawns, surprise zoomies…) never wake
+        // her: they simply happen after she wakes up on her own
+        if !self.interruptible() || self.mode == Mode::Sleep {
             return;
         }
         // late-night judgment 01:00-05:00: nightcap, blanket, yawns every 10 min
@@ -1601,8 +1613,12 @@ THANK YOU ♥".into(), 3.0));
                 self.gain(5.0);
                 self.say("THAT WAS FUN!\n♥ ♥", 3.0);
                 self.set_mode(Mode::Happy, 2.0);
+                self.planner.after_play();
             }
-            Mode::Sleep => self.set_mode(Mode::Yawn, 2.5),
+            Mode::Sleep => {
+                self.planner.after_wake(self.now);
+                self.set_mode(Mode::Yawn, 2.5);
+            }
             Mode::SlowBlink => {
                 self.say("I LOVE YOU TOO\n♥ (IN CAT)", 4.0);
                 self.gain(3.0);
@@ -1671,7 +1687,8 @@ THANK YOU ♥".into(), 3.0));
             self.set_mode(Mode::Grumpy, 4.0);
             return;
         }
-        let sleepy = self.st.energy < 35.0;
+        self.planner.update_tired(self.st.energy);
+        let sleepy = self.planner.tired;
         let night = self.local(now).3 < 5;
         // activity level: how much she roams and plays vs. lounges
         let act = [0.25f32, 1.0, 1.9, 3.2][self.st.activity.min(3) as usize];
@@ -1723,20 +1740,58 @@ THANK YOU ♥".into(), 3.0));
             (if self.st.joy < 40.0 { 1.5 } else { 0.1 }, 36), // sad
             (0.9, 37),                                 // waves hello
         ];
-        let total: f32 = choices.iter().map(|c| c.0).sum();
-        let mut r = self.rng.f() * total;
-        let mut pick = 0;
-        for &(w, id) in choices {
-            if r < w {
-                pick = id;
-                break;
+        let mut pick = match self.planner.queue.pop_front() {
+            // a sequence in progress (rest after play, settle into a nap…)
+            Some(next) => next,
+            None => {
+                let energy = self.st.energy;
+                let weights: Vec<(f32, u8)> = choices.iter().map(|&(w, id)| (w * self.planner.factor(id, now, energy, night), id)).collect();
+                let total: f32 = weights.iter().map(|c| c.0).sum();
+                let mut r = self.rng.f() * total;
+                let mut pick = 0;
+                for &(w, id) in &weights {
+                    if r < w {
+                        pick = id;
+                        break;
+                    }
+                    r -= w;
+                }
+                pick
             }
-            r -= w;
+        };
+        if pick == plan::pick::NAP {
+            // a real nap: yawn (unless she just did), then settle in
+            let just_yawned = self.planner.recent.back().map(|r| r.0 == plan::pick::YAWN).unwrap_or(false);
+            if just_yawned {
+                pick = plan::pick::SETTLE_SLEEP;
+                self.planner.queue.clear();
+            } else {
+                pick = plan::pick::YAWN;
+                self.planner.start_nap();
+            }
+        }
+        self.planner.remember(pick, now);
+        if !self.planner.queue.is_empty() {
+            // keep a sequence flowing
+            self.next_idle = self.t + (FPS as f32 * self.rng.range(2.0, 3.5)) as u64;
         }
         let cx = CAT_CX as f32;
         match pick {
             0 => self.set_mode(Mode::Groom, 4.0),
             1 => self.set_mode(Mode::Yawn, 2.5),
+            42 => {
+                // circle, curl up, and actually sleep for a while
+                self.stance = Body::Sit;
+                let mins = if self.planner.tired || night { self.rng.range(5.0, 10.0) } else { self.rng.range(3.0, 5.0) };
+                self.set_mode(Mode::Sleep, mins * 60.0);
+            }
+            43 => {
+                self.stance = Body::Loaf;
+                self.say_one(&["*PANTS*", "*CATCHES\nHER BREATH*", "PHEW ♥"], 2.0);
+                self.set_mode(Mode::Idle, 0.0);
+                self.next_idle = self.t + (FPS as f32 * self.rng.range(6.0, 10.0)) as u64;
+            }
+            44 => self.set_mode(Mode::Look, 3.0),
             2 => {
                 self.say_one(MEOWS, 2.5);
                 self.set_mode(Mode::Meow, 2.0);
@@ -1935,6 +1990,7 @@ THANK YOU ♥".into(), 3.0));
                     self.gain(6.0 + n as f32 * 0.5);
                     let line = if n > 0 { format!("*PANTS* CAUGHT\nIT {n} TIMES! ★") } else { "*PANTS* THE DOT\nESCAPED AGAIN".to_string() };
                     self.say(&line, 4.0);
+                    self.planner.after_play();
                     self.nav = None;
                     self.walk_to = None;
                     self.set_mode(Mode::Happy, 2.0);
@@ -1954,6 +2010,7 @@ THANK YOU ♥".into(), 3.0));
                     self.st.energy = (self.st.energy - 5.0).max(0.0);
                     self.gain(4.0);
                     self.say(if alone { "*PUTS BALL\nAWAY* ♥" } else { "BEST GAME\nEVER ♥ *PANTS*" }, 3.0);
+                    self.planner.after_play();
                     self.set_mode(Mode::Happy, 2.0);
                 } else if let Some(b) = self.ball {
                     if held {
@@ -2198,6 +2255,7 @@ THANK YOU ♥".into(), 3.0));
                     self.st.energy = (self.st.energy - 10.0).max(0.0);
                     self.say("WHEEE! ♥\n*FLOP*", 3.0);
                     self.set_mode(Mode::BellyUp, 5.0);
+                    self.planner.after_play();
                     self.walk_to = None;
                 } else {
                     let cur = self.cur_plat();
@@ -3323,6 +3381,8 @@ THANK YOU ♥".into(), 3.0));
     }
 
     fn act(&mut self, a: Act, now: f64) {
+        // you asked for something: drop any planned sequence
+        self.planner.queue.clear();
         // the laser / ball buttons toggle their game
         if a == Act::Laser {
             if let Fun::Laser { until, .. } = &mut self.fun {
@@ -6016,6 +6076,78 @@ mod panel_perf {
                 }
                 eprintln!("scale {s} tab {tab}: render {real:?}, dry run {:?}", t0.elapsed() / 5);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod sequencing {
+    use super::*;
+
+    /// 8 simulated hours on her own: her days make sense.
+    #[test]
+    fn behaviour_is_coherent() {
+        for seed in [1u64, 7, 42, 99, 1234] {
+            let mut b = Brain::bare();
+            b.rng = Rng::new(seed);
+            b.st.roam = false;
+            b.cfg.sabotage = false;
+            let mut now = 5_000_000.0;
+            let mut last_mode = b.mode;
+            let mut sleep_start: Option<f64> = None;
+            let mut sleep_info = String::new();
+            let mut sleeps: Vec<(f64, f64)> = Vec::new();
+            let mut plays_ended: Vec<f64> = Vec::new();
+            let ticks = FPS as u64 * 3600 * 8;
+            for _ in 0..ticks {
+                now += 1.0 / FPS as f64;
+                // a human who takes the breaks she asks for, so the nag doesn't run the day
+                if b.attn_since.is_some() {
+                    b.start_break(now);
+                }
+                let was_busy = b.busy();
+                let had_break = b.break_until.is_some();
+                b.tick(now);
+                // the break cycle (her job) is allowed to wake her
+                let break_event = b.attn_since.is_some() || (had_break && b.break_until.is_none());
+                b.cosmetics();
+                b.fx.clear();
+                if was_busy && !b.busy() {
+                    plays_ended.push(now);
+                }
+                if b.mode != last_mode {
+                    if b.mode == Mode::Sleep {
+                        sleep_start = Some(now);
+                        sleep_info = format!("from {last_mode:?}, planned {:.0} s, energy {:.0}, break {}, focus {}", b.mlen as f32 / FPS as f32, b.st.energy, b.break_until.is_some(), b.focus_until.is_some());
+                    } else if last_mode == Mode::Sleep {
+                        if let Some(s0) = sleep_start.take() {
+                            if break_event {
+                                last_mode = b.mode;
+                                continue;
+                            }
+                            if now - s0 < 150.0 {
+                                eprintln!("seed {seed}: short sleep {:.0} s ({sleep_info}) -> {:?}, break {} attn {}", now - s0, b.mode, b.break_until.is_some(), b.attn_since.is_some());
+                            }
+                            sleeps.push((s0, now));
+                        }
+                    }
+                    last_mode = b.mode;
+                }
+            }
+            assert!(!sleeps.is_empty(), "seed {seed}: she naps at some point in 8 hours");
+            for (s0, s1) in &sleeps {
+                assert!(s1 - s0 >= 150.0, "seed {seed}: a {:.0} s nap is too short", s1 - s0);
+            }
+            for w in sleeps.windows(2) {
+                let awake = w[1].0 - w[0].1;
+                assert!(awake >= plan::AWAKE_MIN - 1.0 || b.st.energy < 15.0, "seed {seed}: fell asleep again {awake:.0} s after waking");
+            }
+            // after a game she rests or grooms before anything else energetic
+            let recent: Vec<u8> = b.planner.recent.iter().map(|r| r.0).collect();
+            for w in recent.windows(2) {
+                assert_ne!(w[0], w[1], "seed {seed}: the same activity twice in a row");
+            }
+            eprintln!("seed {seed}: {} naps ({:.0}-{:.0} s), {} games", sleeps.len(), sleeps.iter().map(|s| s.1 - s.0).fold(f64::MAX, f64::min), sleeps.iter().map(|s| s.1 - s.0).fold(0.0, f64::max), plays_ended.len());
         }
     }
 }

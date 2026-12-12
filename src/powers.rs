@@ -20,8 +20,19 @@ pub(super) const PRESETS: &[(&str, &str)] = &[
 const BUBBLE_W: usize = 26;
 const BUBBLE_LINES: usize = 3;
 
+/// One line of the chat with her.
+#[derive(Clone)]
+pub(super) struct ChatMsg {
+    pub poko: bool,
+    pub text: String,
+    /// small grey system line (✓ allowed …, stopped)
+    pub note: bool,
+}
+
 pub(super) struct Powers {
     pub ai: AiConfig,
+    /// the chat (RAM only)
+    pub chat: std::collections::VecDeque<ChatMsg>,
     pub handle: Option<agent::AgentHandle>,
     /// conversation so far (kept across asks, compacted by the agent)
     pub history: Vec<serde_json::Value>,
@@ -41,7 +52,7 @@ pub(super) struct Powers {
 
 impl Powers {
     pub fn new(ai: AiConfig) -> Powers {
-        Powers { ai, handle: None, history: Vec::new(), live: String::new(), status: String::new(), confirm: None, bursts: Vec::new(), shown: 0, last_reply: String::new(), tokens: (0, 0), started: 0.0 }
+        Powers { ai, chat: Default::default(), handle: None, history: Vec::new(), live: String::new(), status: String::new(), confirm: None, bursts: Vec::new(), shown: 0, last_reply: String::new(), tokens: (0, 0), started: 0.0 }
     }
 }
 
@@ -56,6 +67,18 @@ impl Brain {
     }
 
     pub(super) fn ask_with(&mut self, prompt: &str, images: Vec<(Vec<u8>, &'static str)>, now: f64) {
+        self.ask_shown(prompt, prompt, images, now);
+    }
+
+    fn chat_push(&mut self, poko: bool, text: &str, note: bool) {
+        self.powers.chat.push_back(ChatMsg { poko, text: text.to_string(), note });
+        while self.powers.chat.len() > 200 {
+            self.powers.chat.pop_front();
+        }
+    }
+
+    /// `shown` is what appears in the chat as your message (a menu preset shows its label).
+    pub(super) fn ask_shown(&mut self, shown: &str, prompt: &str, images: Vec<(Vec<u8>, &'static str)>, now: f64) {
         let prompt = prompt.trim();
         if prompt.is_empty() {
             return;
@@ -70,6 +93,7 @@ impl Brain {
             self.set_mode(Mode::Sad, 2.0);
             return;
         }
+        self.chat_push(false, shown.trim(), false);
         let task = Task { prompt: prompt.to_string(), images, history: self.powers.history.clone(), ctx: self.ai_context(now) };
         self.powers.handle = Some(agent::run::spawn(task, self.powers.ai.clone()));
         self.powers.live.clear();
@@ -182,6 +206,7 @@ impl Brain {
                 let clean = persona::clean(&text);
                 let clean = if clean.is_empty() { "done ✨".to_string() } else { clean };
                 self.powers.last_reply = clean.clone();
+                self.chat_push(true, &clean, false);
                 self.powers.bursts = persona::pages(&clean, BUBBLE_W, BUBBLE_LINES);
                 self.powers.shown = 0;
                 self.show_burst();
@@ -193,11 +218,14 @@ impl Brain {
                 self.powers.handle = None;
                 self.powers.confirm = None;
                 self.bubble_act = None;
+                self.powers.live.clear();
                 if e == "stopped" {
+                    self.chat_push(true, "stopped", true);
                     self.say("ok, stopped 🐾", 2.5);
                     self.set_mode(Mode::Idle, 0.0);
                 } else {
                     let msg: String = e.chars().take(120).collect();
+                    self.chat_push(true, &format!("that broke: {e}"), true);
                     self.agent_say(&format!("mrrp… that broke: {msg}"), 9.0);
                     self.set_mode(Mode::Sad, 2.5);
                 }
@@ -234,10 +262,11 @@ impl Brain {
 
     /// Answer a pending ✔/✖ question.
     pub(super) fn agent_confirm(&mut self, ok: bool) {
-        let Some((id, _)) = self.powers.confirm.take() else { return };
+        let Some((id, what)) = self.powers.confirm.take() else { return };
         if let Some(h) = &self.powers.handle {
             let _ = h.tx.send(AgentCmd::Confirm { id, ok });
         }
+        self.chat_push(true, &format!("{} {what}", if ok { "✓ allowed:" } else { "✗ said no to:" }), true);
         self.bubble_act = None;
         if ok {
             self.agent_say("on it 🐾", 30.0);
@@ -259,8 +288,8 @@ impl Brain {
 
     /// Menu ▸ Powers ▸ preset.
     pub(super) fn ask_preset(&mut self, i: usize, now: f64) {
-        if let Some((_, prompt)) = PRESETS.get(i) {
-            self.ask(prompt, now);
+        if let Some((label, prompt)) = PRESETS.get(i) {
+            self.ask_shown(label, prompt, Vec::new(), now);
         }
     }
 
@@ -281,6 +310,7 @@ impl Brain {
     /// Forget the conversation (next ask starts fresh).
     pub(super) fn agent_reset(&mut self) {
         self.powers.history.clear();
+        self.powers.chat.clear();
         self.say("fresh start ✨\n(i forgot our chat)", 2.5);
     }
 
@@ -327,6 +357,164 @@ impl Brain {
         match agent::tools::undo_last() {
             Ok(m) => self.agent_say(&format!("undone ↩ {m}"), 4.0),
             Err(e) => self.agent_say(&e, 3.0),
+        }
+    }
+}
+
+/// The brains you can pick in the AI tab: label, config value.
+pub(super) const PROVIDERS: &[(&str, &str)] = &[
+    ("Auto", "auto"),
+    ("Claude", "anthropic"),
+    ("Bedrock", "bedrock"),
+    ("GPT", "openai"),
+    ("Gemini", "gemini"),
+    ("Claude Code", "claude-cli"),
+    ("Codex", "codex-cli"),
+    ("Gemini CLI", "gemini-cli"),
+    ("Off", "off"),
+];
+
+impl Brain {
+    /// Can this brain be used right now (key present / CLI installed)?
+    pub(super) fn provider_ready(&self, p: &str) -> bool {
+        use crate::agent::cli::Kind;
+        use crate::agent::config::key;
+        match p {
+            "auto" => AiConfig { provider: "auto".into(), ..AiConfig::default() }.resolved().is_some(),
+            "anthropic" | "openai" | "gemini" => key(p).is_some(),
+            "bedrock" => key("bedrock").is_some() || crate::agent::sigv4::find_creds(None).is_some(),
+            "claude-cli" => Kind::Claude.installed(),
+            "codex-cli" => Kind::Codex.installed(),
+            "gemini-cli" => Kind::Gemini.installed(),
+            _ => true,
+        }
+    }
+
+    /// Which key slot the selected provider uses.
+    pub(super) fn key_slot(&self) -> Option<&'static str> {
+        match self.powers.ai.resolved().as_deref().unwrap_or(&self.powers.ai.provider) {
+            "anthropic" => Some("anthropic"),
+            "openai" => Some("openai"),
+            "gemini" => Some("gemini"),
+            "bedrock" => Some("bedrock"),
+            _ => None,
+        }
+    }
+
+    pub(super) fn ai_set_provider(&mut self, i: usize) {
+        if let Some((label, v)) = PROVIDERS.get(i) {
+            self.powers.ai.provider = v.to_string();
+            self.powers.ai.model.clear();
+            self.powers.ai.save();
+            self.powers.history.clear();
+            self.say(&format!("brain: {label}"), 2.0);
+        }
+    }
+
+    pub(super) fn ai_paste_key(&mut self) {
+        let Some(slot) = self.key_slot().or(match self.powers.ai.provider.as_str() {
+            "anthropic" | "openai" | "gemini" | "bedrock" => Some(match self.powers.ai.provider.as_str() {
+                "anthropic" => "anthropic",
+                "openai" => "openai",
+                "gemini" => "gemini",
+                _ => "bedrock",
+            }),
+            _ => None,
+        }) else {
+            self.say("pick Claude, Bedrock,\nGPT or Gemini first", 3.0);
+            return;
+        };
+        let k = crate::utils::clipboard_get().unwrap_or_default().trim().to_string();
+        if k.len() < 12 || k.contains(char::is_whitespace) {
+            self.say("copy your API key\nfirst, then click paste", 3.5);
+            return;
+        }
+        match crate::agent::config::set_key(slot, &k) {
+            Ok(()) => {
+                // don't leave the secret on the clipboard or in the history
+                self.clip_hist.retain(|c| c.trim() != k);
+                self.fx.push(Fx::Copy(String::new()));
+                self.say("key saved ✓\n(clipboard cleared)", 3.0);
+            }
+            Err(e) => self.say(&format!("couldn't save: {e}"), 3.0),
+        }
+    }
+
+    pub(super) fn ai_clear_key(&mut self) {
+        if let Some(slot) = self.key_slot() {
+            let _ = crate::agent::config::set_key(slot, "");
+            self.say("key removed", 2.0);
+        }
+    }
+
+    pub(super) fn ai_style(&mut self, i: u8) {
+        use crate::agent::config::Style;
+        self.powers.ai.style = [Style::CaveCat, Style::Chatty, Style::Plain][i.min(2) as usize];
+        self.powers.ai.save();
+    }
+
+    pub(super) fn ai_effort(&mut self, i: u8) {
+        use crate::agent::llm::Effort;
+        self.powers.ai.effort = [Effort::Low, Effort::Medium, Effort::High][i.min(2) as usize];
+        self.powers.ai.save();
+    }
+
+    pub(super) fn ai_screen_ok(&mut self) {
+        self.powers.ai.screen_ok = !self.powers.ai.screen_ok;
+        self.powers.ai.save();
+    }
+
+    pub(super) fn ai_open_file(&mut self) {
+        let f = crate::store::config_dir().join("ai.txt");
+        if !f.exists() {
+            self.powers.ai.save();
+        }
+        crate::utils::open_path(&f);
+    }
+
+    /// Chat input (panel): Enter sends to her agent brain, or the pet parser offline.
+    pub fn panel_key(&mut self, st: &mut PanelState, k: talk::Key, now: f64) -> bool {
+        use talk::Key;
+        if st.tab != panel::TAB_CHAT {
+            return false;
+        }
+        match k {
+            Key::Char(c) => {
+                if st.draft.chars().count() < 4000 {
+                    st.draft.push(c);
+                }
+            }
+            Key::Back => {
+                st.draft.pop();
+            }
+            Key::DeleteWord => {
+                let t = st.draft.trim_end().to_string();
+                st.draft = t.rfind(' ').map(|i| t[..=i].to_string()).unwrap_or_default();
+            }
+            Key::ClearLine | Key::Esc => st.draft.clear(),
+            Key::Paste(_) => st.draft.push_str(&crate::utils::clipboard_get().unwrap_or_default().replace('\n', " ")),
+            Key::Enter => self.chat_send(st, now),
+            Key::Up if st.draft.is_empty() => {
+                if let Some(m) = self.powers.chat.iter().rev().find(|m| !m.poko) {
+                    st.draft = m.text.clone();
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    pub(super) fn chat_send(&mut self, st: &mut PanelState, now: f64) {
+        let d = std::mem::take(&mut st.draft);
+        let d = d.trim();
+        if d.is_empty() {
+            return;
+        }
+        st.scroll = 0;
+        if self.powers.confirm.is_some() || self.powers.ai.resolved().is_none() {
+            self.command(d, now);
+        } else {
+            self.ask(d, now);
         }
     }
 }

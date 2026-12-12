@@ -250,6 +250,11 @@ impl Window {
                         m.prev.clear();
                     }
                 }
+                Event::KeyPress(e) if Some(e.event) == self.panel => {
+                    if let Some(k) = self.translate_key(e.detail, u16::from(e.state)) {
+                        out.push(Ev::PanelKey(k));
+                    }
+                }
                 Event::KeyPress(e) if self.bar.is_some() => {
                     if let Some(k) = self.translate_key(e.detail, u16::from(e.state)) {
                         out.push(Ev::BarKey(k));
@@ -689,7 +694,7 @@ impl Window {
             WindowClass::INPUT_OUTPUT,
             0,
             &CreateWindowAux::new().background_pixel(0x1a1724).event_mask(
-                EventMask::EXPOSURE | EventMask::BUTTON_PRESS | EventMask::POINTER_MOTION | EventMask::STRUCTURE_NOTIFY,
+                EventMask::EXPOSURE | EventMask::BUTTON_PRESS | EventMask::POINTER_MOTION | EventMask::STRUCTURE_NOTIFY | EventMask::KEY_PRESS,
             ),
         );
         let utf8 = self.atom("UTF8_STRING");

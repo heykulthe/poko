@@ -38,11 +38,13 @@ pub struct PanelState {
     /// rows scrolled in long lists (clipboard, memory)
     pub scroll: usize,
     pub(super) hits: Vec<((f32, f32, f32, f32), Hit)>,
+    /// what you're typing in the chat
+    pub draft: String,
 }
 
 impl Default for PanelState {
     fn default() -> Self {
-        PanelState { tab: 0, hover: (-1.0, -1.0), scroll: 0, hits: Vec::new() }
+        PanelState { tab: 0, hover: (-1.0, -1.0), scroll: 0, hits: Vec::new(), draft: String::new() }
     }
 }
 
@@ -60,17 +62,21 @@ impl PanelState {
     }
 }
 
-pub const TAB_CLIP: usize = 1;
+pub const TAB_CHAT: usize = 0;
+pub const TAB_CLIP: usize = 2;
+pub const TAB_AI: usize = 7;
 
-const TABS: [(&str, &str, u32); 8] = [
+const TABS: [(&str, &str, u32); 10] = [
+    ("Chat", "text", 0xff9500),
     ("Home", "home", 0x007aff),
     ("Clipboard", "doc", 0xaf52de),
-    ("Memory", "spark", 0xff9500),
+    ("Memory", "spark", 0xffcc00),
     ("Wellness", "heart", 0xff2d55),
-    ("Tools", "bolt", 0x5856d6),
+    ("Quick tools", "bolt", 0x5856d6),
     ("Appearance", "brush", 0x30b0c7),
+    ("AI", "eye", 0x34c759),
     ("Settings", "gear", 0x8e8e93),
-    ("Shortcuts", "text", 0x34c759),
+    ("Shortcuts", "text", 0x636366),
 ];
 
 fn card(ui: &mut Ui, x: f32, y: f32, w: f32, h: f32) {
@@ -210,28 +216,211 @@ impl Brain {
         );
 
         // ---------------- content
+        let brain = self.brain_label();
+        let chat_sub = format!("Ask her anything, or ask her to do it. Brain: {brain}.");
         let (title, sub) = match st.tab {
-            0 => ("Home", "Poko lives on her own. Hover over her to play."),
-            1 => ("Clipboard", "What you copied lately. Kept in memory only, never saved."),
-            2 => ("Memory", "Things you asked her to remember, and reminders."),
-            3 => ("Wellness", "Little rituals so you don't burn out."),
-            4 => ("Tools", "Handy desk magic, one click away."),
-            5 => ("Appearance", "Make Poko yours."),
-            6 => ("Settings", "Breaks, reminders and behaviour."),
+            0 => ("Chat", chat_sub.as_str()),
+            1 => ("Home", "Poko lives on her own. Hover over her to play."),
+            2 => ("Clipboard", "What you copied lately. Kept in memory only, never saved."),
+            3 => ("Memory", "Things you asked her to remember, and reminders."),
+            4 => ("Wellness", "Little rituals so you don't burn out."),
+            5 => ("Quick tools", "Small desk helpers. Her real powers are in Chat."),
+            6 => ("Appearance", "Make Poko yours."),
+            7 => ("AI", "The brain behind her powers."),
+            8 => ("Settings", "Breaks, reminders and behaviour."),
             _ => ("Shortcuts", "Talk to her and play, without any menus."),
         };
         ui.text(title, CX, 22.0, 24.0, Weight::Semibold, TEXT);
         ui.text(sub, CX, 54.0, 13.0, Weight::Regular, SEC);
         match st.tab {
-            0 => self.page_home(ui, st, now),
-            1 => self.page_clip(ui, st),
-            2 => self.page_memory(ui, st, now),
-            3 => self.page_well(ui, st),
-            4 => self.page_tools(ui, st),
-            5 => self.page_look(ui, st, now),
-            6 => self.page_settings(ui, st),
+            0 => self.page_chat(ui, st),
+            1 => self.page_home(ui, st, now),
+            2 => self.page_clip(ui, st),
+            3 => self.page_memory(ui, st, now),
+            4 => self.page_well(ui, st),
+            5 => self.page_tools(ui, st),
+            6 => self.page_look(ui, st, now),
+            7 => self.page_ai(ui, st),
+            8 => self.page_settings(ui, st),
             _ => self.page_keys(ui),
         }
+    }
+
+    // ---------------------------------------------------------------- chat
+
+    fn page_chat(&self, ui: &mut Ui, st: &mut PanelState) {
+        const TOP: f32 = 80.0;
+        let input_y = PH as f32 - 58.0;
+        let chips_y = input_y - 34.0;
+        let bottom = chips_y - 8.0;
+        let maxw = 330.0;
+        let p = &self.powers;
+        // messages from the bottom up (newest last), plus what's happening now
+        let mut items: Vec<(bool, String, bool)> = p.chat.iter().map(|m| (m.poko, crate::art::bubble_safe(&m.text), m.note)).collect();
+        let mut confirm_at: Option<usize> = None;
+        if let Some((_, what)) = &p.confirm {
+            items.push((true, format!("can i {what}?"), false));
+            confirm_at = Some(items.len() - 1);
+        } else if self.agent_busy() {
+            let live = crate::agent::persona::clean(&p.live);
+            let t = if live.is_empty() { crate::art::bubble_safe(&p.status) } else { format!("{}  …", crate::art::bubble_safe(&live)) };
+            items.push((true, if t.trim().is_empty() { "…".into() } else { t }, false));
+        }
+        if items.is_empty() {
+            ui.text_mid("say hi to Poko", CX, 150.0, 30.0, 17.0, Weight::Semibold, TEXT);
+            ui.text("She can look at your screen, find and read your files, fix errors,", CX, 190.0, 12.5, Weight::Regular, SEC);
+            ui.text("tidy folders, research the web, run commands, hand coding work to", CX, 208.0, 12.5, Weight::Regular, SEC);
+            ui.text("Claude Code, and remember things. Risky steps wait for your OK.", CX, 226.0, 12.5, Weight::Regular, SEC);
+        }
+        let n = items.len();
+        let skip = st.scroll.min(n.saturating_sub(1));
+        let mut y = bottom;
+        for (idx, (poko, text, note)) in items.iter().enumerate().rev().skip(skip) {
+            let size = if *note { 11.0 } else { 13.0 };
+            let lines = wrap_px(ui, text, size, maxw);
+            let lh = if *note { 15.0 } else { 18.0 };
+            let extra = if confirm_at == Some(idx) { 34.0 } else { 0.0 };
+            let h = lines.len() as f32 * lh + if *note { 6.0 } else { 16.0 } + extra;
+            if y - h < TOP {
+                break;
+            }
+            y -= h;
+            if *note {
+                for (i, l) in lines.iter().enumerate() {
+                    let tw = ui.text_w(l, size, Weight::Regular);
+                    ui.text(l, CX + (CW - tw) / 2.0, y + 2.0 + i as f32 * lh, size, Weight::Regular, SEC);
+                }
+                y -= 6.0;
+                continue;
+            }
+            let w = lines.iter().map(|l| ui.text_w(l, size, Weight::Regular)).fold(0.0, f32::max).max(if extra > 0.0 { 170.0 } else { 0.0 }) + 24.0;
+            let (bx, bg, fg) = if *poko { (CX + 30.0, 0xe9e9ee, TEXT) } else { (CX + CW - w, ACCENT, 0xffffff) };
+            if *poko {
+                ui.circle(CX + 11.0, y + h - 11.0, 11.0, 0xf7a55e);
+                ui.circle(CX + 7.5, y + h - 13.0, 1.6, 0x1d1d1f);
+                ui.circle(CX + 14.5, y + h - 13.0, 1.6, 0x1d1d1f);
+            }
+            ui.rrect(bx, y, w, h, 14.0, bg);
+            for (i, l) in lines.iter().enumerate() {
+                ui.text(l, bx + 12.0, y + 8.0 + i as f32 * lh, size, Weight::Regular, fg);
+            }
+            if extra > 0.0 {
+                let by = y + h - 34.0;
+                let yes = st.hit((bx + 12.0, by, 80.0, 24.0), Hit::Do(Act::AgentYes));
+                ui.rrect(bx + 12.0, by, 80.0, 24.0, 12.0, if yes { 0x2fb350 } else { GREEN });
+                ui.text_mid("✓ Do it", bx + 26.0, by, 24.0, 12.0, Weight::Semibold, 0xffffff);
+                let no = st.hit((bx + 100.0, by, 70.0, 24.0), Hit::Do(Act::AgentNo));
+                ui.rrect(bx + 100.0, by, 70.0, 24.0, 12.0, if no { 0xdcdce2 } else { 0xffffff });
+                ui.text_mid("✗ No", bx + 118.0, by, 24.0, 12.0, Weight::Semibold, TEXT);
+            }
+            y -= 8.0;
+        }
+        if skip > 0 {
+            ui.text(&format!("↓ {skip} newer"), CX + CW - 80.0, bottom - 2.0, 11.0, Weight::Medium, ACCENT);
+        }
+        // quick asks
+        let mut x = CX;
+        let chips: Vec<(String, Act)> = if self.agent_busy() {
+            vec![("Stop".to_string(), Act::AgentStop)]
+        } else {
+            crate::brain::powers::PRESETS.iter().take(5).enumerate().map(|(i, (l, _))| (l.to_string(), Act::Ask(i as u8))).collect()
+        };
+        for (label, act) in chips {
+            let w = ui.text_w(&label, 11.5, Weight::Medium) + 20.0;
+            if x + w > CX + CW {
+                break;
+            }
+            let hov = st.hit((x, chips_y, w, 24.0), Hit::Do(act));
+            ui.rrect(x, chips_y, w, 24.0, 12.0, if hov { 0xdcdce2 } else { FILL });
+            ui.text_mid(&label, x + 10.0, chips_y, 24.0, 11.5, Weight::Medium, TEXT);
+            x += w + 6.0;
+        }
+        // the input box
+        ui.rrect(CX, input_y, CW - 44.0, 38.0, 19.0, BORDER);
+        ui.rrect(CX + 1.0, input_y + 1.0, CW - 46.0, 36.0, 18.0, CARD);
+        let shown: String = {
+            let d = crate::art::bubble_safe(&st.draft);
+            let mut t = d.clone();
+            while ui.text_w(&t, 13.0, Weight::Regular) > CW - 90.0 && !t.is_empty() {
+                t.remove(0);
+            }
+            t
+        };
+        if st.draft.is_empty() {
+            ui.text_mid("Message Poko…  (type here, Enter to send)", CX + 16.0, input_y, 38.0, 13.0, Weight::Regular, SEC);
+        } else {
+            ui.text_mid(&format!("{shown}|"), CX + 16.0, input_y, 38.0, 13.0, Weight::Regular, TEXT);
+        }
+        let send = st.hit((CX + CW - 38.0, input_y + 2.0, 34.0, 34.0), Hit::Do(Act::ChatSend));
+        ui.circle(CX + CW - 21.0, input_y + 19.0, 17.0, if send { 0x0066d6 } else { ACCENT });
+        ui.seg((CX + CW - 21.0, input_y + 26.0), (CX + CW - 21.0, input_y + 12.0), 2.2, 0xffffff);
+        ui.seg((CX + CW - 26.5, input_y + 17.0), (CX + CW - 21.0, input_y + 11.5), 2.2, 0xffffff);
+        ui.seg((CX + CW - 15.5, input_y + 17.0), (CX + CW - 21.0, input_y + 11.5), 2.2, 0xffffff);
+    }
+
+    // ---------------------------------------------------------------- AI settings
+
+    fn page_ai(&self, ui: &mut Ui, st: &mut PanelState) {
+        use crate::agent::config::Style;
+        use crate::agent::llm::Effort;
+        let ai = &self.powers.ai;
+        card(ui, CX, 84.0, CW, 118.0);
+        ui.text("Brain", CX + 16.0, 96.0, 13.0, Weight::Semibold, TEXT);
+        let provs = crate::brain::powers::PROVIDERS;
+        for (i, (label, v)) in provs.iter().enumerate() {
+            let (col, row) = (i % 5, i / 5);
+            let (x, y) = (CX + 16.0 + col as f32 * 95.0, 120.0 + row as f32 * 34.0);
+            let sel = ai.provider == *v;
+            let hov = st.hit((x, y, 89.0, 28.0), Hit::Do(Act::AiProvider(i as u8)));
+            ui.rrect(x, y, 89.0, 28.0, 8.0, if sel { ACCENT } else if hov { 0xdcdce2 } else { FILL });
+            let ready = self.provider_ready(v);
+            ui.circle(x + 10.0, y + 14.0, 3.0, if ready { GREEN } else { 0xc7c7cc });
+            ui.text_mid(label, x + 18.0, y, 28.0, 11.5, Weight::Medium, if sel { 0xffffff } else { TEXT });
+        }
+        ui.text(&format!("Now using: {}", self.brain_label()), CX + 16.0, 186.0 - 4.0, 11.5, Weight::Regular, SEC);
+
+        card(ui, CX, 212.0, CW, 76.0);
+        match self.key_slot() {
+            Some(slot) => {
+                let k = crate::agent::config::key(slot);
+                ui.text(&format!("API key ({slot})"), CX + 16.0, 224.0, 13.0, Weight::Semibold, TEXT);
+                let shown = k.as_deref().map(crate::agent::config::masked).unwrap_or_else(|| "not set. Copy your key, then press Paste".into());
+                ui.text(&shown, CX + 16.0, 246.0, 12.0, Weight::Regular, SEC);
+                button(ui, st, "Paste key", CX + CW - 196.0, 228.0, 96.0, true, Act::AiPasteKey);
+                button(ui, st, "Remove", CX + CW - 92.0, 228.0, 76.0, false, Act::AiClearKey);
+            }
+            None => {
+                let msg = match ai.resolved().as_deref() {
+                    Some(p) if p.ends_with("-cli") => "Uses your own login for that tool. Nothing to paste.",
+                    _ if ai.provider == "off" => "Her agent brain is off. Pet things still work.",
+                    _ => "Nothing connected yet: pick Claude, GPT, Gemini or Bedrock and paste a key, or install the claude CLI.",
+                };
+                ui.text("Connection", CX + 16.0, 224.0, 13.0, Weight::Semibold, TEXT);
+                ui.text(msg, CX + 16.0, 248.0, 12.0, Weight::Regular, SEC);
+            }
+        }
+
+        card(ui, CX, 298.0, CW, 168.0);
+        ui.text_mid("Voice", CX + 16.0, 306.0, 28.0, 13.0, Weight::Medium, TEXT);
+        let style = match ai.style {
+            Style::CaveCat => 0,
+            Style::Chatty => 1,
+            Style::Plain => 2,
+        };
+        segmented(ui, st, CX + 170.0, 306.0, 318.0, &[("Cave-cat", Act::AiStyle(0)), ("Chatty", Act::AiStyle(1)), ("Plain", Act::AiStyle(2))], style);
+        ui.text_mid("Thinking", CX + 16.0, 342.0, 28.0, 13.0, Weight::Medium, TEXT);
+        let eff = match ai.effort {
+            Effort::Low => 0,
+            Effort::Medium => 1,
+            Effort::High => 2,
+        };
+        segmented(ui, st, CX + 170.0, 342.0, 318.0, &[("Quick", Act::AiEffort(0)), ("Balanced", Act::AiEffort(1)), ("Deep", Act::AiEffort(2))], eff);
+        ui.text("Let her see my screen & clipboard without asking", CX + 16.0, 386.0, 12.5, Weight::Medium, TEXT);
+        switch(ui, st, CX + CW - 62.0, 380.0, ai.screen_ok, Act::AiScreenOk);
+        let (i, o) = self.powers.tokens;
+        ui.text(&format!("This session: {} tokens in, {} out", i, o), CX + 16.0, 424.0, 11.5, Weight::Regular, SEC);
+        button(ui, st, "Test", CX + CW - 216.0, 418.0, 70.0, false, Act::AiTest);
+        button(ui, st, "More (ai.txt)…", CX + CW - 140.0, 418.0, 124.0, false, Act::AiOpenFile);
     }
 
     fn status_short(&self, now: f64) -> String {
@@ -636,6 +825,10 @@ impl Brain {
                 st.scroll = 0;
                 true
             }
+            Some(Hit::Do(Act::ChatSend)) => {
+                self.chat_send(st, now);
+                true
+            }
             Some(Hit::Do(a)) => {
                 self.close_menu();
                 self.act(a, now);
@@ -644,4 +837,38 @@ impl Brain {
             None => false,
         }
     }
+}
+
+/// Word-wrap to a pixel width (long words are broken).
+fn wrap_px(ui: &Ui, text: &str, size: f32, maxw: f32) -> Vec<String> {
+    let mut out = Vec::new();
+    for para in text.lines() {
+        let mut cur = String::new();
+        for w in para.split_whitespace() {
+            let trial = if cur.is_empty() { w.to_string() } else { format!("{cur} {w}") };
+            if ui.text_w(&trial, size, Weight::Regular) <= maxw {
+                cur = trial;
+                continue;
+            }
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+            // a word wider than the line: split it
+            let mut part = String::new();
+            for c in w.chars() {
+                part.push(c);
+                if ui.text_w(&part, size, Weight::Regular) > maxw {
+                    let last = part.pop().unwrap();
+                    out.push(std::mem::take(&mut part));
+                    part.push(last);
+                }
+            }
+            cur = part;
+        }
+        out.push(cur);
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
 }

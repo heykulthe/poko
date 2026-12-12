@@ -128,6 +128,21 @@ fn main() {
                 conn.xtest_fake_input(KEY_PRESS_EVENT, kc, 0, root, 0, 0, 0).unwrap();
                 conn.xtest_fake_input(KEY_RELEASE_EVENT, kc, 0, root, 0, 0, 0).unwrap();
             }
+            "type" => {
+                // lowercase ASCII text via XTEST (keysym = the character)
+                let text = it.next().expect("type TEXT").clone();
+                let setup = conn.setup();
+                let (lo, hi) = (setup.min_keycode, setup.max_keycode);
+                let map = conn.get_keyboard_mapping(lo, hi - lo + 1).unwrap().reply().unwrap();
+                let per = map.keysyms_per_keycode as usize;
+                for ch in text.chars() {
+                    let sym = ch as u32;
+                    if let Some(kc) = map.keysyms.chunks(per).position(|c| c.first() == Some(&sym)).map(|i| i as u8 + lo) {
+                        conn.xtest_fake_input(KEY_PRESS_EVENT, kc, 0, root, 0, 0, 0).unwrap();
+                        conn.xtest_fake_input(KEY_RELEASE_EVENT, kc, 0, root, 0, 0, 0).unwrap();
+                    }
+                }
+            }
             "sleep" => {
                 conn.flush().unwrap();
                 std::thread::sleep(std::time::Duration::from_millis(num(it.next()) as u64));

@@ -24,7 +24,7 @@ use world::{Air, Belt, Nav, Why};
 #[path = "talk.rs"]
 mod talk;
 #[path = "powers.rs"]
-mod powers;
+pub(crate) mod powers;
 pub use talk::{Key, BAR_H, BAR_W};
 use talk::{Bar, BubbleAct};
 
@@ -208,6 +208,17 @@ enum Act {
     AgentStop,
     AgentUndo,
     AgentReset,
+    AgentYes,
+    AgentNo,
+    ChatSend,
+    AiProvider(u8),
+    AiPasteKey,
+    AiClearKey,
+    AiStyle(u8),
+    AiEffort(u8),
+    AiScreenOk,
+    AiTest,
+    AiOpenFile,
 }
 
 /// Longer activities: games, routines and little adventures.
@@ -3323,6 +3334,8 @@ THANK YOU ♥".into(), 3.0));
         let leave_fun = !matches!(
             a,
             Act::Open(_) | Act::Stats | Act::Today | Act::Talk | Act::Locked(_) | Act::Sound | Act::Coat | Act::Snow
+                | Act::AgentYes | Act::AgentNo | Act::ChatSend | Act::AiProvider(_) | Act::AiPasteKey | Act::AiClearKey
+                | Act::AiStyle(_) | Act::AiEffort(_) | Act::AiScreenOk | Act::AiOpenFile
                 | Act::EyeBreaks | Act::Posture | Act::WearAuto | Act::WearSet(_) | Act::Drank | Act::Alchemy | Act::Ocr
                 | Act::StashFile | Act::StashShots | Act::Scroll | Act::Tile | Act::Soul | Act::PurrNoise | Act::IgnorePid(_)
                 | Act::KillPid(_) | Act::ForceKill(_) | Act::Size | Act::Panel | Act::BreakEvery | Act::BreakLen
@@ -3354,6 +3367,17 @@ THANK YOU ♥".into(), 3.0));
             Act::AgentStop => self.agent_stop(),
             Act::AgentUndo => self.agent_undo(),
             Act::AgentReset => self.agent_reset(),
+            Act::AgentYes => self.agent_confirm(true),
+            Act::AgentNo => self.agent_confirm(false),
+            Act::ChatSend => {} // handled by the panel (it owns the draft)
+            Act::AiProvider(i) => self.ai_set_provider(i as usize),
+            Act::AiPasteKey => self.ai_paste_key(),
+            Act::AiClearKey => self.ai_clear_key(),
+            Act::AiStyle(i) => self.ai_style(i),
+            Act::AiEffort(i) => self.ai_effort(i),
+            Act::AiScreenOk => self.ai_screen_ok(),
+            Act::AiTest => self.ask_shown("(test)", "Say hi in at most 8 words, in your voice, and tell me which model you are.", Vec::new(), now),
+            Act::AiOpenFile => self.ai_open_file(),
             Act::Break => self.start_break(now),
             Act::EndBreak => self.end_break(now, true),
             Act::Snooze => self.snooze(now),

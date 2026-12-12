@@ -361,6 +361,26 @@ fn build_menu(items: &[crate::menu::MenuItem], target: &MenuTarget, mtm: MainThr
     menu
 }
 
+/// Keys of a KeyDown event for Poko's text fields.
+fn mac_keys(ev: &NSEvent) -> Vec<crate::brain::Key> {
+    use crate::brain::Key;
+    let code = ev.keyCode();
+    let cmd = ev.modifierFlags().contains(NSEventModifierFlags::Command);
+    let chars = ev.characters().map(|c| c.to_string()).unwrap_or_default();
+    match code {
+        36 | 76 => vec![Key::Enter],
+        53 => vec![Key::Esc],
+        51 => vec![if cmd { Key::ClearLine } else { Key::Back }],
+        126 => vec![Key::Up],
+        125 => vec![Key::Down],
+        123 => vec![Key::Left],
+        124 => vec![Key::Right],
+        _ if cmd && chars == "v" => vec![Key::Paste(String::new())],
+        _ if cmd => vec![],
+        _ => chars.chars().filter(|c| !c.is_control() && (*c as u32) < 0xF700).map(Key::Char).collect(),
+    }
+}
+
 fn primary_height(mtm: MainThreadMarker) -> f64 {
     let screens = NSScreen::screens(mtm);
     screens.firstObject().map(|s| s.frame().size.height).unwrap_or(900.0)
@@ -464,26 +484,7 @@ impl Window {
             // typing in the "Tell Poko…" bar
             if let Some((b, _, _, _)) = &self.bar {
                 if ev_win == Some(Retained::as_ptr(b)) && ty == NSEventType::KeyDown {
-                    use crate::brain::Key;
-                    let code = ev.keyCode();
-                    let cmd = ev.modifierFlags().contains(NSEventModifierFlags::Command);
-                    let chars = ev.characters().map(|c| c.to_string()).unwrap_or_default();
-                    match code {
-                        36 | 76 => out.push(Ev::BarKey(Key::Enter)),
-                        53 => out.push(Ev::BarKey(Key::Esc)),
-                        51 => out.push(Ev::BarKey(if cmd { Key::ClearLine } else { Key::Back })),
-                        126 => out.push(Ev::BarKey(Key::Up)),
-                        125 => out.push(Ev::BarKey(Key::Down)),
-                        123 => out.push(Ev::BarKey(Key::Left)),
-                        124 => out.push(Ev::BarKey(Key::Right)),
-                        _ if cmd && chars == "v" => out.push(Ev::BarKey(Key::Paste(String::new()))),
-                        _ if cmd => {}
-                        _ => {
-                            for c in chars.chars().filter(|c| !c.is_control() && (*c as u32) < 0xF700) {
-                                out.push(Ev::BarKey(Key::Char(c)));
-                            }
-                        }
-                    }
+                    out.extend(mac_keys(&ev).into_iter().map(Ev::BarKey));
                     continue;
                 }
             }
@@ -511,6 +512,14 @@ impl Window {
                         out.push(Ev::PanelDown { x, y });
                     } else if ty == NSEventType::MouseMoved || ty == NSEventType::LeftMouseDragged {
                         out.push(Ev::PanelMotion { x, y });
+                    } else if ty == NSEventType::KeyDown {
+                        out.extend(mac_keys(&ev).into_iter().map(Ev::PanelKey));
+                        continue; // typed into the panel, not beeped at by AppKit
+                    } else if ty == NSEventType::ScrollWheel {
+                        let dy = ev.scrollingDeltaY();
+                        if dy.abs() > 0.5 {
+                            out.push(Ev::PanelScroll { up: dy > 0.0 });
+                        }
                     }
                     self.app.sendEvent(&ev);
                     continue;

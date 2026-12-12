@@ -8,9 +8,6 @@ license = "MIT"
 [dependencies]
 fontdue = { version = "0.9", default-features = false, features = ["std"] }
 serde_json = "1"
-ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
-# TLS with the pure-Rust `ring` provider (no C toolchain / cmake needed on any platform)
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 hmac = "0.12"
 sha2 = "0.10"
 
@@ -18,7 +15,14 @@ sha2 = "0.10"
 libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# HTTPS: pure-Rust TLS (rustls + ring), so there's no OpenSSL to depend on
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 x11rb = { version = "0.14", default-features = false, features = ["shape", "screensaver", "xinput", "xfixes"] }
+
+# HTTPS on macOS / Windows: the system's own TLS (Security.framework / SChannel)
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+ureq = { version = "3", default-features = false, features = ["native-tls", "gzip"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

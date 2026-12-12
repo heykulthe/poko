@@ -331,6 +331,16 @@ pub fn open_void_scroll(tz: i64) {
 }
 
 /// Pause desktop notification banners (GNOME) during focus sprints.
+/// Open a file/folder/URL with the default app (doesn't wait).
+pub fn open_path(p: &Path) {
+    let opener = if cfg!(target_os = "macos") { "open" } else if cfg!(windows) { "explorer" } else { "xdg-open" };
+    if let Ok(mut c) = Command::new(opener).arg(p).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+        std::thread::spawn(move || {
+            let _ = c.wait();
+        });
+    }
+}
+
 pub fn set_dnd(on: bool) -> bool {
     if cfg!(target_os = "linux") && which("gsettings").is_some() {
         return Command::new("gsettings")

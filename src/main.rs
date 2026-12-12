@@ -36,6 +36,8 @@ pub enum Ev {
     PanelDown { x: i32, y: i32 },
     PanelMotion { x: i32, y: i32 },
     PanelScroll { up: bool },
+    /// typing in the control panel (chat)
+    PanelKey(brain::Key),
     PanelClosed,
     /// the ball sprite: grab, drag, throw
     ToyDown { rx: i32, ry: i32 },
@@ -499,6 +501,11 @@ fn main() {
                     panel_st.scroll = if up { panel_st.scroll.saturating_sub(1) } else { (panel_st.scroll + 1).min(200) };
                     panel_dirty = true;
                 }
+                Ev::PanelKey(k) => {
+                    if brain.panel_key(&mut panel_st, k, now) {
+                        panel_dirty = true;
+                    }
+                }
                 Ev::PanelClosed => {
                     panel_ui = None;
                     win.close_panel();
@@ -568,7 +575,8 @@ fn main() {
             }
             next_render = Instant::now() + render_every;
             // every 2 s, check (cheaply, by a dry run) whether the panel content changed
-            if ticks % 16 == 0 {
+            // (every tick while her agent is streaming a reply into the chat)
+            if ticks % 16 == 0 || brain.agent_busy() {
                 panel_check = true;
             }
         } else if ui_changed || (Instant::now() >= next_render && brain.render_rate() > 8) {

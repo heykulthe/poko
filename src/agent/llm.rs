@@ -82,10 +82,16 @@ pub trait Provider: Send {
 pub fn http() -> &'static ureq::Agent {
     static A: OnceLock<ureq::Agent> = OnceLock::new();
     A.get_or_init(|| {
-        // pure-Rust TLS (ring); installing twice is harmless
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        ureq::Agent::config_builder()
-            .http_status_as_error(false)
+        #[cfg(target_os = "linux")]
+        #[allow(deprecated)]
+        {
+            // pure-Rust TLS (ring); installing twice is harmless
+            let _ = rustls::crypto::ring::default_provider().install_default();
+        }
+        let b = ureq::Agent::config_builder();
+        #[cfg(not(target_os = "linux"))]
+        let b = b.tls_config(ureq::tls::TlsConfig::builder().provider(ureq::tls::TlsProvider::NativeTls).build());
+        b.http_status_as_error(false)
             .timeout_connect(Some(Duration::from_secs(15)))
             .timeout_recv_response(Some(Duration::from_secs(120)))
             .timeout_recv_body(Some(Duration::from_secs(600)))
